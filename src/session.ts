@@ -7,6 +7,8 @@ import treeKill = require('tree-kill');
 import { MIObject, MIParser, MIRecord, MIValue } from './mi';
 import { DebugViewSink, RegisterEntry } from './tree';
 
+export type DisassemblyMode = 'side' | 'bottom' | 'off';
+
 type Config = vscode.DebugConfiguration & {
   elfFile?: string;
   qemuPath?: string;
@@ -16,7 +18,7 @@ type Config = vscode.DebugConfiguration & {
   buildCommand?: string;
   ledRegister?: string;
   stopOnEntry?: boolean;
-  disassembly?: boolean;
+  disassembly?: boolean | DisassemblyMode;
 };
 
 interface DAPRequest {
@@ -703,7 +705,7 @@ export class QemuDebugAdapter implements vscode.DebugAdapter {
       if (!this.terminated && this.status === 'Stopped' && this.stopSeq === seq) {
         this.onStopped?.();
       }
-    }, 25);
+    }, 250);
     this.stopNotifyTimer.unref?.();
   }
 
@@ -893,43 +895,36 @@ export class QemuDebugAdapter implements vscode.DebugAdapter {
     const forwardCount = insnOffset > 0 ? insnOffset + count : count;
     const endAddr = (targetAddr + forwardCount * 4) >>> 0;
 
-    let after: DAPDisassembledInstruction[] = [];
-    try {
-      after = await this.disassembleRange(targetAddr, endAddr);
-    } catch {
-      try {
-        after = await this.disassembleRange(targetAddr, (targetAddr + count * 2) >>> 0);
-      } catch {
-        after = [];
-      }
-    }
+    const after = await this.disassembleBounded(targetAddr, endAddr, false);
 
-    let allInsns = after;
+    let before: DAPDisassembledInstruction[] = [];
     if (insnOffset < 0 && targetAddr > 0) {
       const startAddr = Math.max(0, targetAddr - Math.abs(insnOffset) * 4) & ~1;
-      let before: DAPDisassembledInstruction[] = [];
-      try {
-        before = await this.disassembleRange(startAddr, targetAddr);
-        // If startAddr landed in unmapped/vector data, GDB omits src_and_asm_line for the whole chunk;
-        // re-disassemble from the first function entry inside [startAddr, targetAddr) to restore source lines.
-        if (before.length > 0 && !before.some((i) => i.location)) {
-          const firstSym = before[0].symbol;
-          const codeEntry = before.find((i) => i.symbol && i.symbol !== firstSym);
-          if (codeEntry) {
-            const codeStart = Number(codeEntry.address);
-            if (Number.isFinite(codeStart) && codeStart < targetAddr) {
-              const withSrc = await this.disassembleRange(codeStart, targetAddr);
-              const prefix = before.filter((i) => Number(i.address) < codeStart);
-              before = [...prefix, ...withSrc];
-            }
+      before = await this.disassembleBounded(startAddr, targetAddr, true);
+      // If startAddr landed in unmapped/vector data, GDB omits src_and_asm_line for the whole chunk;
+      // re-disassemble from the first function entry inside [startAddr, targetAddr) to restore source lines.
+      if (before.length > 0 && !before.some((i) => i.location)) {
+        const firstSym = before[0].symbol;
+        const codeEntry = before.find((i) => i.symbol && i.symbol !== firstSym);
+        if (codeEntry) {
+          const codeStart = Number(codeEntry.address);
+          if (Number.isFinite(codeStart) && codeStart < targetAddr) {
+            const withSrc = await this.disassembleBounded(codeStart, targetAddr, true);
+            const prefix = before.filter((i) => Number(i.address) < codeStart);
+            before = [...prefix, ...withSrc];
           }
         }
-      } catch {
-        before = [];
       }
       before = before.filter((i) => Number(i.address) < targetAddr);
-      allInsns = [...before, ...after];
     }
+
+    // Guarantee strictly ascending, duplicate-free addresses so VS Code's binary search locates targetAddr accurately.
+    const byAddr = new Map<number, DAPDisassembledInstruction>();
+    for (const insn of [...before, ...after]) {
+      const num = Number(insn.address);
+      if (Number.isFinite(num)) byAddr.set(num, insn);
+    }
+    const allInsns = [...byAddr.entries()].sort((a, b) => a[0] - b[0]).map((e) => e[1]);
 
     let sliced: DAPDisassembledInstruction[];
     if (insnOffset < 0) {
@@ -956,6 +951,57 @@ export class QemuDebugAdapter implements vscode.DebugAdapter {
     }
 
     this.reply(m, { instructions: sliced });
+  }
+
+  private async disassembleBounded(
+    startAddr: number,
+    endAddr: number,
+    alignFromEnd: boolean
+  ): Promise<DAPDisassembledInstruction[]> {
+    if (endAddr <= startAddr) return [];
+    try {
+      return await this.disassembleRange(startAddr, endAddr);
+    } catch (err) {
+      if (!alignFromEnd) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const match = msg.match(/0x[0-9a-fA-F]+/);
+        const failAddr = match ? (Number(match[0]) >>> 0) & ~1 : NaN;
+        if (Number.isFinite(failAddr) && failAddr > startAddr && failAddr < endAddr) {
+          try {
+            return await this.disassembleRange(startAddr, failAddr);
+          } catch {
+            // Fall through to binary search
+          }
+        }
+        let lo = 1;
+        let hi = Math.floor((endAddr - startAddr) / 2);
+        let best: DAPDisassembledInstruction[] = [];
+        while (lo <= hi) {
+          const mid = Math.floor((lo + hi) / 2);
+          try {
+            best = await this.disassembleRange(startAddr, (startAddr + mid * 2) >>> 0);
+            lo = mid + 1;
+          } catch {
+            hi = mid - 1;
+          }
+        }
+        return best;
+      }
+
+      let lo = 0;
+      let hi = Math.floor((endAddr - startAddr) / 2) - 1;
+      let best: DAPDisassembledInstruction[] = [];
+      while (lo <= hi) {
+        const mid = Math.floor((lo + hi) / 2);
+        try {
+          best = await this.disassembleRange((startAddr + mid * 2) >>> 0, endAddr);
+          hi = mid - 1;
+        } catch {
+          lo = mid + 1;
+        }
+      }
+      return best;
+    }
   }
 
   private async disassembleRange(startAddr: number, endAddr: number): Promise<DAPDisassembledInstruction[]> {
@@ -1003,8 +1049,11 @@ export class QemuDebugAdapter implements vscode.DebugAdapter {
     return out;
   }
 
-  isDisassemblyEnabled(): boolean {
-    return this.cfg?.disassembly !== false;
+  getDisassemblyMode(): DisassemblyMode {
+    const mode = this.cfg?.disassembly;
+    if (mode === false || mode === 'off') return 'off';
+    if (mode === 'bottom') return 'bottom';
+    return 'side';
   }
 
   getStopSeq(): number {

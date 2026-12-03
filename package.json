@@ -2,7 +2,7 @@
   "name": "qemu-debug",
   "displayName": "qemu-debug",
   "description": "QEMU Cortex-M3 debugging for mps2-an385",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "publisher": "harikalyan",
   "icon": "media/icon.png",
   "repository": {
@@ -77,9 +77,22 @@
                 "type": "boolean"
               },
               "disassembly": {
-                "type": "boolean",
-                "default": true,
-                "description": "Open full mixed source/disassembly view while debugging"
+                "enum": [
+                  "side",
+                  "bottom",
+                  "off",
+                  true,
+                  false
+                ],
+                "default": "side",
+                "markdownEnumDescriptions": [
+                  "Open Disassembly beside the source file (right pane)",
+                  "Open Disassembly below the source file (bottom pane)",
+                  "Disable automatic Disassembly view",
+                  "Alias for \"side\"",
+                  "Alias for \"off\""
+                ],
+                "description": "Disassembly View placement while debugging: \"side\" (right pane), \"bottom\" (below source), or \"off\" / false to disable"
               }
             }
           },
@@ -112,9 +125,22 @@
                 "type": "number"
               },
               "disassembly": {
-                "type": "boolean",
-                "default": true,
-                "description": "Open full mixed source/disassembly view while debugging"
+                "enum": [
+                  "side",
+                  "bottom",
+                  "off",
+                  true,
+                  false
+                ],
+                "default": "side",
+                "markdownEnumDescriptions": [
+                  "Open Disassembly beside the source file (right pane)",
+                  "Open Disassembly below the source file (bottom pane)",
+                  "Disable automatic Disassembly view",
+                  "Alias for \"side\"",
+                  "Alias for \"off\""
+                ],
+                "description": "Disassembly View placement while debugging: \"side\" (right pane), \"bottom\" (below source), or \"off\" / false to disable"
               }
             }
           }
@@ -131,7 +157,7 @@
             "machine": "${make:QEMU_MACH}",
             "buildCommand": "make -C ${workspaceFolder}",
             "ledRegister": "${make:LED_ADDR}",
-            "disassembly": true
+            "disassembly": "side"
           }
         ]
       }

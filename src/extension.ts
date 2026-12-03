@@ -1,6 +1,6 @@
 import * as path from 'path';
 import * as vscode from 'vscode';
-import { QemuDebugAdapter } from './session';
+import { DisassemblyMode, QemuDebugAdapter } from './session';
 import { normalizeAddress, QemuDebugViews } from './tree';
 
 /**
@@ -29,7 +29,8 @@ class BuiltinDisassemblyController {
   }
 
   private async ensurePanes(adapter: QemuDebugAdapter, frameId = 0): Promise<void> {
-    if (!adapter.isDisassemblyEnabled()) return;
+    const mode = adapter.getDisassemblyMode();
+    if (mode === 'off') return;
     adapter.markStopSynced();
 
     try {
@@ -45,7 +46,7 @@ class BuiltinDisassemblyController {
         await this.ensureSourceInFirstPane(adapter.getStopSeq(), frameId, src.path, src.line);
       }
 
-      await this.ensureDisassemblyInSecondPane(wasFocusedInDisassembly);
+      await this.ensureDisassemblyInSecondPane(mode, wasFocusedInDisassembly);
     } catch {
       /* Built-in Disassembly View remains manually accessible from editor context menu. */
     }
@@ -85,7 +86,10 @@ class BuiltinDisassemblyController {
     editor?.revealRange?.(selection, vscode.TextEditorRevealType?.InCenter ?? 1);
   }
 
-  private async ensureDisassemblyInSecondPane(preserveDisassemblyFocus: boolean): Promise<void> {
+  private async ensureDisassemblyInSecondPane(
+    mode: Exclude<DisassemblyMode, 'off'>,
+    preserveDisassemblyFocus: boolean
+  ): Promise<void> {
     const existing = this.findDisassemblyTab();
 
     // Fast path: already open in the second pane and currently on top.
@@ -94,27 +98,33 @@ class BuiltinDisassemblyController {
     }
 
     const openCmd = await this.resolveOpenCommand();
+    const allGroups = vscode.window.tabGroups?.all || [];
 
-    if (
-      existing &&
-      existing.group.viewColumn !== vscode.ViewColumn.Two &&
-      existing.group.viewColumn !== vscode.ViewColumn.One
-    ) {
-      // Present in a 3rd+ pane -> close so we re-open cleanly in the second pane.
+    if (existing && existing.group.viewColumn !== vscode.ViewColumn.Two) {
+      if (
+        existing.group.viewColumn === vscode.ViewColumn.One &&
+        allGroups.length <= 1 &&
+        existing.group.tabs.length <= 1
+      ) {
+        return;
+      }
+      // Misplaced (e.g. pane 1 alongside source or pane 3+) -> close so we re-open cleanly in pane 2.
       await vscode.window.tabGroups.close(existing, true);
     }
 
-    const moveFromFirstGroup = existing?.group.viewColumn === vscode.ViewColumn.One;
     const hasSecondGroup = (vscode.window.tabGroups?.all || []).some(
       (g) => g.viewColumn === vscode.ViewColumn.Two
     );
 
-    if (!moveFromFirstGroup && hasSecondGroup) {
+    if (hasSecondGroup) {
       await vscode.commands.executeCommand('workbench.action.focusSecondEditorGroup');
       await vscode.commands.executeCommand(openCmd);
     } else {
+      await vscode.commands.executeCommand('workbench.action.focusFirstEditorGroup');
+      await vscode.commands.executeCommand(
+        mode === 'bottom' ? 'workbench.action.newGroupBelow' : 'workbench.action.newGroupRight'
+      );
       await vscode.commands.executeCommand(openCmd);
-      await vscode.commands.executeCommand('workbench.action.moveEditorToNextGroup');
     }
 
     if (!preserveDisassemblyFocus) {
