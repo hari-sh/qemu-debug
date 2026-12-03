@@ -28,6 +28,7 @@ interface DAPRequest {
 
 interface DAPDisassembledInstruction {
   address: string;
+  instructionBytes?: string;
   instruction: string;
   symbol?: string;
   location?: { name: string; path: string };
@@ -935,16 +936,18 @@ export class QemuDebugAdapter implements vscode.DebugAdapter {
   private async disassembleRange(startAddr: number, endAddr: number): Promise<DAPDisassembledInstruction[]> {
     const startHex = `0x${(startAddr >>> 0).toString(16)}`;
     const endHex = `0x${(endAddr >>> 0).toString(16)}`;
-    const rec = await this.mi(`data-disassemble -s "${startHex}" -e "${endHex}" -- 4`);
+    const rec = await this.mi(`data-disassemble -s "${startHex}" -e "${endHex}" -- 5`);
     const out: DAPDisassembledInstruction[] = [];
 
     const pushInsn = (asm: MIObject, location?: { name: string; path: string }, line?: number) => {
       const addr = this.asString(asm.address);
       const inst = this.asString(asm.inst).replace(/\t+/g, ' ').trim();
       if (!addr || !inst) return;
+      const opcodes = this.asString(asm.opcodes) || undefined;
       const symbol = this.asString(asm['func-name']) || undefined;
       out.push({
         address: addr,
+        instructionBytes: opcodes,
         instruction: inst,
         symbol,
         location,
