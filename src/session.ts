@@ -28,12 +28,13 @@ interface DAPRequest {
 
 interface DAPDisassembledInstruction {
   address: string;
-  instructionBytes?: string;
   instruction: string;
   symbol?: string;
   location?: { name: string; path: string };
   line?: number;
 }
+
+const MACHINE_CODE_MAX_WIDTH = 11;
 
 const LOCALS_SCOPE_REF = 1;
 
@@ -63,6 +64,7 @@ export class QemuDebugAdapter implements vscode.DebugAdapter {
   private registerNames: string[] = [];
   private frameLocations = new Map<number, { path: string; line: number }>();
   private stopSeq = 0;
+  private stopNotifyTimer?: NodeJS.Timeout;
   private activeFrameId = 0;
   private terminated = false;
   private disposed = false;
@@ -691,8 +693,18 @@ export class QemuDebugAdapter implements vscode.DebugAdapter {
         this.frameLocations.set(sf.id, { path: sf.source.path, line: Math.max(1, sf.line || 1) });
       }
     }
+    if (this.stopNotifyTimer) clearTimeout(this.stopNotifyTimer);
     this.reply(m, { stackFrames, totalFrames: stackFrames.length });
-    this.onStopped?.();
+    const seq = this.stopSeq;
+    // Give VS Code a brief tick to finish processing stackFrames so onDidChangeActiveStackItem
+    // runs once focusedInstructionReference is updated; fall back if no UI stack listener fires.
+    this.stopNotifyTimer = setTimeout(() => {
+      this.stopNotifyTimer = undefined;
+      if (!this.terminated && this.status === 'Stopped' && this.stopSeq === seq) {
+        this.onStopped?.();
+      }
+    }, 25);
+    this.stopNotifyTimer.unref?.();
   }
 
   private async handleVariables(m: DAPRequest) {
@@ -915,16 +927,29 @@ export class QemuDebugAdapter implements vscode.DebugAdapter {
       } catch {
         before = [];
       }
-      const seen = new Set(before.map((i) => i.address));
-      allInsns = [...before, ...after.filter((i) => !seen.has(i.address))];
+      before = before.filter((i) => Number(i.address) < targetAddr);
+      allInsns = [...before, ...after];
     }
 
     let sliced: DAPDisassembledInstruction[];
     if (insnOffset < 0) {
+      const lookbackCount = Math.abs(insnOffset);
       const targetIdx = allInsns.findIndex((i) => Number(i.address) >= targetAddr);
       const anchor = targetIdx >= 0 ? targetIdx : allInsns.length;
-      const startIdx = Math.max(0, anchor + insnOffset);
-      sliced = allInsns.slice(startIdx, startIdx + count);
+      if (anchor < lookbackCount) {
+        // VS Code indexes result[-instructionOffset] as memoryReference + offset (R = 0).
+        // When near 0x0 with fewer than lookbackCount prior instructions, pad leading slots
+        // with address "-1" (ignored by VS Code's list) so R = 0 still lands on targetAddr.
+        const padCount = lookbackCount - anchor;
+        const pad: DAPDisassembledInstruction[] = Array.from({ length: padCount }, () => ({
+          address: '-1',
+          instruction: '',
+        }));
+        sliced = [...pad, ...allInsns.slice(0, Math.max(0, count - padCount))];
+      } else {
+        const startIdx = anchor - lookbackCount;
+        sliced = allInsns.slice(startIdx, startIdx + count);
+      }
     } else {
       const startIdx = Math.min(allInsns.length, insnOffset);
       sliced = allInsns.slice(startIdx, startIdx + count);
@@ -943,12 +968,14 @@ export class QemuDebugAdapter implements vscode.DebugAdapter {
       const addr = this.asString(asm.address);
       const inst = this.asString(asm.inst).replace(/\t+/g, ' ').trim();
       if (!addr || !inst) return;
-      const opcodes = this.asString(asm.opcodes) || undefined;
+      const opcodes = this.asString(asm.opcodes);
+      const instruction = opcodes
+        ? `${opcodes.padEnd(MACHINE_CODE_MAX_WIDTH, ' ')}    ${inst}`
+        : inst;
       const symbol = this.asString(asm['func-name']) || undefined;
       out.push({
         address: addr,
-        instructionBytes: opcodes,
-        instruction: inst,
+        instruction,
         symbol,
         location,
         line,
@@ -984,6 +1011,13 @@ export class QemuDebugAdapter implements vscode.DebugAdapter {
     return this.stopSeq;
   }
 
+  markStopSynced(): void {
+    if (this.stopNotifyTimer) {
+      clearTimeout(this.stopNotifyTimer);
+      this.stopNotifyTimer = undefined;
+    }
+  }
+
   getSourceLocation(frameId = 0): { path: string; line: number } | undefined {
     return this.frameLocations.get(frameId) ?? this.frameLocations.values().next().value;
   }
@@ -992,14 +1026,28 @@ export class QemuDebugAdapter implements vscode.DebugAdapter {
     this.status = 'Stopped';
     this.stopSeq++;
     this.frameLocations.clear();
+    if (this.stopNotifyTimer) clearTimeout(this.stopNotifyTimer);
+    const seq = this.stopSeq;
     void this.refreshPeripheralViews();
     this.sendEvent('stopped', { reason, threadId: 1, allThreadsStopped: true });
-    this.onStopped?.();
+    // Defer pane sync briefly so VS Code's stackTrace supplies instructionPointerReference
+    // before DisassemblyView initializes and centers at 50%; handleStackTrace cancels this immediately.
+    this.stopNotifyTimer = setTimeout(() => {
+      this.stopNotifyTimer = undefined;
+      if (!this.terminated && this.status === 'Stopped' && this.stopSeq === seq) {
+        this.onStopped?.();
+      }
+    }, 50);
+    this.stopNotifyTimer.unref?.();
   }
 
   private end() {
     if (this.terminated) return;
     this.terminated = true;
+    if (this.stopNotifyTimer) {
+      clearTimeout(this.stopNotifyTimer);
+      this.stopNotifyTimer = undefined;
+    }
     this.frameLocations.clear();
     this.stopQmpLedMonitor();
     this.rejectAllPending(new Error('Debug session terminated'));

@@ -30,6 +30,7 @@ class BuiltinDisassemblyController {
 
   private async ensurePanes(adapter: QemuDebugAdapter, frameId = 0): Promise<void> {
     if (!adapter.isDisassemblyEnabled()) return;
+    adapter.markStopSynced();
 
     try {
       const disasmBefore = this.findDisassemblyTab();
@@ -75,12 +76,13 @@ class BuiltinDisassemblyController {
 
     this.lastSyncedSourceKey = key;
     const selection = new vscode.Range(line0, 0, line0, 0);
-    await vscode.window.showTextDocument(vscode.Uri.file(sourcePath), {
+    const editor = await vscode.window.showTextDocument(vscode.Uri.file(sourcePath), {
       viewColumn: vscode.ViewColumn.One,
       preserveFocus: true,
       preview: false,
       selection,
     });
+    editor?.revealRange?.(selection, vscode.TextEditorRevealType?.InCenter ?? 1);
   }
 
   private async ensureDisassemblyInSecondPane(preserveDisassemblyFocus: boolean): Promise<void> {
