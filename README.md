@@ -6,7 +6,7 @@ VS Code debugging extension for ARM Cortex-M3 firmware running on QEMU (`mps2-an
 
 - **Launch & Attach Debugging**: Spawns `qemu-system-arm` (`-S -gdb`, `-kernel`) and `arm-none-eabi-gdb` (`--interpreter=mi2`), or attaches to a running QEMU GDB server. Supports breakpoints (conditional and while running), stepping, pause, call stack, locals, hover/watch evaluation, and Debug Console (prefix raw GDB commands with `>`).
 - **Registers & Live 8-LED Strip**: Compact two-column Cortex-M3 register view with inline click-to-edit (`Enter` or blur to apply, `Escape` to cancel), plus a pinned 8-LED strip polled via QMP every `60ms` while running (or GDB fallback on stop in `attach` mode).
-- **Memory View**: Shows 10 eight-byte rows (`0x00000000` default) with start-address navigation and inline click-to-edit on any 4-byte word.
+- **Memory View**: Defaults to 10 rows x 2 columns (two 4-byte words / 8 bytes per row, starting at `0x00000000`) with configurable `memoryRows` / `memoryColumns`, a register-follow dropdown (`Addr`, `SP`, `PC`, `LR`, `MSP`, `PSP`, `R0`–`R12`) beside the inline start-address bar + **Read** button, and inline click-to-edit on any 4-byte word.
 - **Configurable Disassembly View**: Controlled by `"disassembly"` in `launch.json`: `"side"` (default, right pane), `"bottom"` (below source), or `"off"` / `false` (disabled). Keeps the active source file on top in the first pane and VS Code's built-in Disassembly View (address, hex machine-code bytes, and mnemonics with C source overlay, assembly breakpoints, and instruction stepping) on top in the configured split pane, closing Disassembly when the session ends.
 - **`Makefile` Interpolation (`${make:VAR}`)**: Runs `buildCommand` before launch and resolves `${make:VAR}` placeholders from the workspace `Makefile`.
 
@@ -59,6 +59,8 @@ VS Code debugging extension for ARM Cortex-M3 firmware running on QEMU (`mps2-an
 | `ledRegister` | No | `0x40028000` | 32-bit MMIO address monitored for the 8-LED strip |
 | `stopOnEntry` | No | `true` | Halt at `Reset_Handler` on start (`false` continues immediately) |
 | `disassembly` | No | `"side"` | Disassembly View placement: `"side"` (`true`), `"bottom"`, or `"off"` (`false`) |
+| `memoryRows` | No | `10` | Number of rows shown in the Memory view |
+| `memoryColumns` | No | `2` | Number of 4-byte word columns per row in the Memory view |
 
 ### `attach`
 
@@ -71,6 +73,8 @@ VS Code debugging extension for ARM Cortex-M3 firmware running on QEMU (`mps2-an
 | `gdbPath` | No | `arm-none-eabi-gdb` | Path or binary name for ARM GDB |
 | `gdbPort` | No | `3333` | TCP port of the running QEMU GDB server |
 | `disassembly` | No | `"side"` | Disassembly View placement: `"side"` (`true`), `"bottom"`, or `"off"` (`false`) |
+| `memoryRows` | No | `10` | Number of rows shown in the Memory view |
+| `memoryColumns` | No | `2` | Number of 4-byte word columns per row in the Memory view |
 
 ## Development
 

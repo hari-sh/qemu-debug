@@ -14,21 +14,27 @@ export interface LedState {
 export interface DebugViewSink {
   setRegisters(registers: RegisterEntry[]): void;
   setLeds(leds: LedState): void;
+  setMemoryLayout(rows?: number, columns?: number): void;
   setMemoryHex(address: string, hexBytes: string): void;
   setMemoryError(address: string, error: string): void;
-  getMemoryRequest(): { address: string; byteCount: number };
+  getMemoryRequest(): { address: string; byteCount: number; followRegister?: string };
   clearSession(): void;
 }
 
 export interface ViewActionHandler {
   onWriteRegister(name: string, value: string): Promise<void>;
   onReadMemory(address: string): Promise<void>;
+  onFollowRegister(register?: string): Promise<void>;
   onWriteMemory(address: string, value: string): Promise<void>;
 }
 
 const DEFAULT_MEMORY_ADDRESS = '0x00000000';
 const DEFAULT_MEMORY_ROWS = 10;
-const DEFAULT_MEMORY_BYTES = DEFAULT_MEMORY_ROWS * 8;
+const DEFAULT_MEMORY_COLUMNS = 2;
+const FOLLOW_REGISTERS = [
+  'sp', 'pc', 'lr', 'msp', 'psp',
+  'r0', 'r1', 'r2', 'r3', 'r4', 'r5', 'r6', 'r7', 'r8', 'r9', 'r10', 'r11', 'r12',
+] as const;
 
 const REGISTER_DISPLAY_NAMES: Record<string, string> = {
   control: 'ctrl',
@@ -382,11 +388,15 @@ interface MemoryRow {
 }
 
 /**
- * Webview view rendering 10 8-byte rows (two 4-byte words per row) with inline editing.
+ * Webview view rendering configurable rows and 4-byte word columns (default 10 rows x 2 columns) with inline editing.
  */
 export class QemuMemoryViewProvider implements vscode.WebviewViewProvider {
   private view?: vscode.WebviewView;
+  private manualAddress = DEFAULT_MEMORY_ADDRESS;
   private address = DEFAULT_MEMORY_ADDRESS;
+  private followRegister?: string;
+  private rowCount = DEFAULT_MEMORY_ROWS;
+  private columns = DEFAULT_MEMORY_COLUMNS;
   private rows: MemoryRow[] = [];
   private error?: string;
 
@@ -404,23 +414,9 @@ export class QemuMemoryViewProvider implements vscode.WebviewViewProvider {
       }
       const handler = this.getHandler();
       if (msg.type === 'readMemory') {
-        const addr = normalizeAddress(String(msg.address || DEFAULT_MEMORY_ADDRESS));
-        if (!addr) {
-          this.setError(`Invalid address: ${msg.address}`);
-          return;
-        }
-        this.address = addr;
-        this.error = undefined;
-        if (!handler) {
-          this.rows = [];
-          this.postState();
-          return;
-        }
-        try {
-          await handler.onReadMemory(addr);
-        } catch (err) {
-          this.setError(err instanceof Error ? err.message : String(err));
-        }
+        await this.readAddress(String(msg.address || DEFAULT_MEMORY_ADDRESS));
+      } else if (msg.type === 'followRegister') {
+        await this.setFollowRegister(String(msg.register ?? ''));
       } else if (msg.type === 'writeMemory') {
         if (!handler) {
           this.setError('Start debugging and pause target to edit memory.');
@@ -440,14 +436,92 @@ export class QemuMemoryViewProvider implements vscode.WebviewViewProvider {
     this.postState();
   }
 
-  getRequest(): { address: string; byteCount: number } {
-    return { address: this.address, byteCount: DEFAULT_MEMORY_BYTES };
+  async readAddress(rawAddress: string): Promise<void> {
+    const addr = normalizeAddress(String(rawAddress || DEFAULT_MEMORY_ADDRESS));
+    if (!addr) {
+      this.setError(`Invalid address: ${rawAddress}`);
+      return;
+    }
+    this.followRegister = undefined;
+    this.manualAddress = addr;
+    this.address = addr;
+    this.error = undefined;
+    const handler = this.getHandler();
+    if (!handler) {
+      this.rows = [];
+      this.postState();
+      return;
+    }
+    this.postState();
+    try {
+      await handler.onReadMemory(addr);
+    } catch (err) {
+      this.setError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async setFollowRegister(rawRegister: string): Promise<void> {
+    const reg = rawRegister.trim().toLowerCase();
+    if (!reg) {
+      this.followRegister = undefined;
+      this.address = this.manualAddress;
+      this.error = undefined;
+      const handler = this.getHandler();
+      if (!handler) {
+        this.rows = [];
+        this.postState();
+        return;
+      }
+      this.postState();
+      try {
+        await handler.onReadMemory(this.address);
+      } catch (err) {
+        this.setError(err instanceof Error ? err.message : String(err));
+      }
+      return;
+    }
+
+    if (!(FOLLOW_REGISTERS as readonly string[]).includes(reg)) {
+      this.setError(`Unsupported register: ${rawRegister}`);
+      return;
+    }
+    this.followRegister = reg;
+    this.error = undefined;
+    const handler = this.getHandler();
+    if (!handler) {
+      this.rows = [];
+      this.postState();
+      return;
+    }
+    this.postState();
+    try {
+      await handler.onFollowRegister(reg);
+    } catch (err) {
+      this.setError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  setLayout(rows?: number, columns?: number) {
+    this.rowCount = toPositiveInt(rows, DEFAULT_MEMORY_ROWS);
+    this.columns = toPositiveInt(columns, DEFAULT_MEMORY_COLUMNS);
+    this.postState();
+  }
+
+  getRequest(): { address: string; byteCount: number; followRegister?: string } {
+    return {
+      address: this.address,
+      byteCount: this.rowCount * this.columns * 4,
+      followRegister: this.followRegister,
+    };
   }
 
   setMemoryHex(address: string, hexBytes: string) {
     this.address = address;
+    if (!this.followRegister) {
+      this.manualAddress = address;
+    }
     this.error = undefined;
-    this.rows = formatMemoryRows(address, hexBytes);
+    this.rows = formatMemoryRows(address, hexBytes, this.columns);
     this.postState();
   }
 
@@ -458,6 +532,8 @@ export class QemuMemoryViewProvider implements vscode.WebviewViewProvider {
 
   clear() {
     this.rows = [];
+    this.rowCount = DEFAULT_MEMORY_ROWS;
+    this.columns = DEFAULT_MEMORY_COLUMNS;
     this.error = undefined;
     this.postState();
   }
@@ -466,13 +542,19 @@ export class QemuMemoryViewProvider implements vscode.WebviewViewProvider {
     void this.view?.webview.postMessage({
       type: 'state',
       address: this.address,
+      followRegister: this.followRegister ?? '',
       rows: this.rows,
+      rowCount: this.rowCount,
+      columns: this.columns,
       error: this.error,
     });
   }
 
   private renderHtml(): string {
     const nonce = crypto.randomBytes(16).toString('hex');
+    const regOptions = FOLLOW_REGISTERS
+      .map((r) => `<option value="${r}">${r.toUpperCase()}</option>`)
+      .join('');
     return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -490,10 +572,27 @@ export class QemuMemoryViewProvider implements vscode.WebviewViewProvider {
     }
     .bar {
       display: flex;
+      flex-wrap: nowrap;
       align-items: center;
       gap: 4px;
-      padding: 6px 10px;
+      padding: 4px 8px;
       border-bottom: 1px solid var(--vscode-panel-border, rgba(128, 128, 128, 0.2));
+    }
+    .mode-select {
+      flex-shrink: 0;
+      height: 22px;
+      padding: 0 4px;
+      border: 1px solid var(--vscode-dropdown-border, transparent);
+      border-radius: 2px;
+      background: var(--vscode-dropdown-background);
+      color: var(--vscode-dropdown-foreground);
+      font-family: var(--vscode-font-family);
+      font-size: 11px;
+      outline: none;
+      cursor: pointer;
+    }
+    .mode-select:focus {
+      border-color: var(--vscode-focusBorder, #007fd4);
     }
     .addr-input {
       flex: 1;
@@ -512,6 +611,7 @@ export class QemuMemoryViewProvider implements vscode.WebviewViewProvider {
       border-color: var(--vscode-focusBorder, #007fd4);
     }
     .go-btn {
+      flex-shrink: 0;
       height: 22px;
       padding: 0 8px;
       border: none;
@@ -541,6 +641,7 @@ export class QemuMemoryViewProvider implements vscode.WebviewViewProvider {
     }
     .list {
       padding: 2px 0;
+      overflow-x: auto;
     }
     .row {
       display: flex;
@@ -607,6 +708,10 @@ export class QemuMemoryViewProvider implements vscode.WebviewViewProvider {
 </head>
 <body>
   <div class="bar">
+    <select id="modeSelect" class="mode-select" title="Follow register or use custom address">
+      <option value="">Addr</option>
+      ${regOptions}
+    </select>
     <input id="addrInput" class="addr-input" type="text" value="${DEFAULT_MEMORY_ADDRESS}" placeholder="0x00000000" title="Start address (shows 10 rows of 8 bytes)" />
     <button id="goBtn" class="go-btn">Read</button>
   </div>
@@ -614,21 +719,36 @@ export class QemuMemoryViewProvider implements vscode.WebviewViewProvider {
   <div id="root" class="list"></div>
   <script nonce="${nonce}">
     const vscode = acquireVsCodeApi();
+    const modeSelect = document.getElementById('modeSelect');
     const addrInput = document.getElementById('addrInput');
     const goBtn = document.getElementById('goBtn');
     const root = document.getElementById('root');
     const errEl = document.getElementById('error');
     let currentRows = [];
+    let currentColumns = ${DEFAULT_MEMORY_COLUMNS};
+    let currentFollow = '';
+    let lastStateAddr = '${DEFAULT_MEMORY_ADDRESS}';
     let editingAddr = null;
 
     function submitAddress() {
       const addr = addrInput.value.trim() || '${DEFAULT_MEMORY_ADDRESS}';
+      if (currentFollow && addr.toLowerCase() === lastStateAddr.toLowerCase()) {
+        vscode.postMessage({ type: 'followRegister', register: currentFollow });
+        return;
+      }
+      modeSelect.value = '';
       vscode.postMessage({ type: 'readMemory', address: addr });
     }
 
+    modeSelect.addEventListener('change', () => {
+      vscode.postMessage({ type: 'followRegister', register: modeSelect.value });
+    });
     goBtn.addEventListener('click', submitAddress);
     addrInput.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') submitAddress();
+      if (e.key === 'Enter') {
+        modeSelect.value = '';
+        vscode.postMessage({ type: 'readMemory', address: addrInput.value.trim() || '${DEFAULT_MEMORY_ADDRESS}' });
+      }
     });
 
     function render() {
@@ -648,6 +768,9 @@ export class QemuMemoryViewProvider implements vscode.WebviewViewProvider {
 
         const wordsEl = document.createElement('div');
         wordsEl.className = 'words';
+        wordsEl.style.gridTemplateColumns = currentColumns <= 2
+          ? 'repeat(' + currentColumns + ', minmax(0, 1fr))'
+          : 'repeat(' + currentColumns + ', minmax(max-content, 1fr))';
 
         for (const word of rowData.words) {
           if (editingAddr === word.address) {
@@ -707,14 +830,25 @@ export class QemuMemoryViewProvider implements vscode.WebviewViewProvider {
     window.addEventListener('message', (event) => {
       const msg = event.data;
       if (!msg || msg.type !== 'state') return;
-      if (msg.address && document.activeElement !== addrInput) {
-        addrInput.value = msg.address;
+      currentFollow = msg.followRegister || '';
+      if (document.activeElement !== modeSelect) {
+        modeSelect.value = currentFollow;
+      }
+      if (msg.address) {
+        lastStateAddr = msg.address;
+        if (document.activeElement !== addrInput) {
+          addrInput.value = msg.address;
+        }
       }
       if (msg.error) {
         errEl.textContent = msg.error;
         errEl.classList.add('visible');
       } else {
         errEl.classList.remove('visible');
+      }
+      if (msg.columns) currentColumns = msg.columns;
+      if (msg.rowCount && msg.columns) {
+        addrInput.title = 'Start address (shows ' + msg.rowCount + ' rows of ' + (msg.columns * 4) + ' bytes)';
       }
       currentRows = Array.isArray(msg.rows) ? msg.rows : [];
       if (!editingAddr) render();
@@ -749,6 +883,10 @@ export class QemuDebugViews implements DebugViewSink, vscode.Disposable {
     this.registersProvider.updateLeds(leds.rawValue, true);
   }
 
+  setMemoryLayout(rows?: number, columns?: number) {
+    this.memoryProvider.setLayout(rows, columns);
+  }
+
   setMemoryHex(address: string, hexBytes: string) {
     this.memoryProvider.setMemoryHex(address, hexBytes);
   }
@@ -757,7 +895,7 @@ export class QemuDebugViews implements DebugViewSink, vscode.Disposable {
     this.memoryProvider.setError(error);
   }
 
-  getMemoryRequest(): { address: string; byteCount: number } {
+  getMemoryRequest(): { address: string; byteCount: number; followRegister?: string } {
     return this.memoryProvider.getRequest();
   }
 
@@ -783,14 +921,21 @@ function formatHexWord(value: string): string {
   return `0x${(num >>> 0).toString(16).padStart(8, '0')}`;
 }
 
-function formatMemoryRows(baseAddress: string, hexBytes: string): MemoryRow[] {
+function toPositiveInt(value: unknown, fallback: number): number {
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 1 ? Math.floor(n) : fallback;
+}
+
+function formatMemoryRows(baseAddress: string, hexBytes: string, columns = DEFAULT_MEMORY_COLUMNS): MemoryRow[] {
   const base = parseInt(baseAddress, 0) >>> 0;
+  const cols = toPositiveInt(columns, DEFAULT_MEMORY_COLUMNS);
+  const hexCharsPerRow = cols * 8;
   const rows: MemoryRow[] = [];
-  for (let offset = 0; offset + 16 <= hexBytes.length; offset += 16) {
+  for (let offset = 0; offset + hexCharsPerRow <= hexBytes.length; offset += hexCharsPerRow) {
     const rowBase = (base + offset / 2) >>> 0;
     const words: MemoryWord[] = [];
     let ascii = '';
-    for (let w = 0; w < 2; w++) {
+    for (let w = 0; w < cols; w++) {
       const chunk = hexBytes.slice(offset + w * 8, offset + (w + 1) * 8);
       const bytes = chunk.match(/.{2}/g)!.map((b) => parseInt(b, 16));
       const word = ((bytes[3] << 24) | (bytes[2] << 16) | (bytes[1] << 8) | bytes[0]) >>> 0;

@@ -186,6 +186,10 @@ export function activate(context: vscode.ExtensionContext) {
       if (!addr) throw new Error(`Invalid address: ${address}`);
       await activeAdapter.readMemoryToView(addr);
     },
+    onFollowRegister: async () => {
+      if (!activeAdapter) throw new Error('No active QEMU debug session.');
+      await activeAdapter.refreshMemoryView(true);
+    },
     onWriteMemory: async (address, value) => {
       if (!activeAdapter) throw new Error('No active QEMU debug session.');
       const parsed = Number(value.trim());

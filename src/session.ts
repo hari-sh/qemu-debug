@@ -19,6 +19,8 @@ type Config = vscode.DebugConfiguration & {
   ledRegister?: string;
   stopOnEntry?: boolean;
   disassembly?: boolean | DisassemblyMode;
+  memoryRows?: number;
+  memoryColumns?: number;
 };
 
 interface DAPRequest {
@@ -262,6 +264,7 @@ export class QemuDebugAdapter implements vscode.DebugAdapter {
 
     const env = this.buildEnv();
     this.views?.setLeds({ address: this.cfg.ledRegister });
+    this.views?.setMemoryLayout(this.cfg.memoryRows, this.cfg.memoryColumns);
 
     if (!attach && this.cfg.buildCommand) {
       this.status = 'Building';
@@ -756,17 +759,35 @@ export class QemuDebugAdapter implements vscode.DebugAdapter {
     await this.refreshMemoryView();
   }
 
-  async refreshMemoryView(): Promise<void> {
-    if (!this.views || this.status !== 'Stopped' || this.terminated) return;
+  async refreshMemoryView(throwOnError = false): Promise<void> {
+    if (!this.views || this.status !== 'Stopped' || this.terminated) {
+      if (throwOnError) {
+        throw new Error('Target must be stopped before reading memory.');
+      }
+      return;
+    }
     const req = this.views.getMemoryRequest();
+    let targetAddr = req.address;
+    if (req.followRegister) {
+      try {
+        targetAddr = await this.readRegisterAddress(req.followRegister);
+      } catch (err) {
+        if (throwOnError) throw err;
+        if (this.status === 'Stopped') {
+          this.views.setMemoryError(targetAddr, err instanceof Error ? err.message : String(err));
+        }
+        return;
+      }
+    }
     try {
-      const hex = await this.readMemoryHex(req.address, req.byteCount);
+      const hex = await this.readMemoryHex(targetAddr, req.byteCount);
       if (this.status === 'Stopped') {
-        this.views.setMemoryHex(req.address, hex);
+        this.views.setMemoryHex(targetAddr, hex);
       }
     } catch (err) {
+      if (throwOnError) throw err;
       if (this.status === 'Stopped') {
-        this.views.setMemoryError(req.address, err instanceof Error ? err.message : String(err));
+        this.views.setMemoryError(targetAddr, err instanceof Error ? err.message : String(err));
       }
     }
   }
@@ -833,6 +854,19 @@ export class QemuDebugAdapter implements vscode.DebugAdapter {
         return { name, value };
       })
       .filter((r) => r.name.length > 0);
+  }
+
+  private async readRegisterAddress(regName: string): Promise<string> {
+    const clean = regName.trim().toLowerCase();
+    if (!/^[a-z0-9_]+$/.test(clean)) {
+      throw new Error(`Invalid register: ${regName}`);
+    }
+    const rec = await this.mi(`data-evaluate-expression "(unsigned int)$${clean}"`);
+    const num = Number(this.asString(rec.results.value));
+    if (!Number.isFinite(num)) {
+      throw new Error(`Could not read $${clean}`);
+    }
+    return `0x${(num >>> 0).toString(16).padStart(8, '0')}`;
   }
 
   private async readMemoryHex(addr: string, byteCount: number): Promise<string> {

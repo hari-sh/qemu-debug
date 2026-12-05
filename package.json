@@ -2,7 +2,7 @@
   "name": "qemu-debug",
   "displayName": "qemu-debug",
   "description": "QEMU Cortex-M3 debugging for mps2-an385",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "publisher": "harikalyan",
   "icon": "media/icon.png",
   "repository": {
@@ -93,6 +93,18 @@
                   "Alias for \"off\""
                 ],
                 "description": "Disassembly View placement while debugging: \"side\" (right pane), \"bottom\" (below source), or \"off\" / false to disable"
+              },
+              "memoryRows": {
+                "type": "integer",
+                "minimum": 1,
+                "default": 10,
+                "description": "Number of rows shown in the Memory view"
+              },
+              "memoryColumns": {
+                "type": "integer",
+                "minimum": 1,
+                "default": 2,
+                "description": "Number of 4-byte word columns shown per row in the Memory view"
               }
             }
           },
@@ -141,6 +153,18 @@
                   "Alias for \"off\""
                 ],
                 "description": "Disassembly View placement while debugging: \"side\" (right pane), \"bottom\" (below source), or \"off\" / false to disable"
+              },
+              "memoryRows": {
+                "type": "integer",
+                "minimum": 1,
+                "default": 10,
+                "description": "Number of rows shown in the Memory view"
+              },
+              "memoryColumns": {
+                "type": "integer",
+                "minimum": 1,
+                "default": 2,
+                "description": "Number of 4-byte word columns shown per row in the Memory view"
               }
             }
           }
@@ -187,7 +211,7 @@
       "view/title": [
         {
           "command": "qemu-m3.refreshViews",
-          "when": "view == qemu-m3.memoryView || view == qemu-m3.registersView",
+          "when": "view == qemu-m3.registersView",
           "group": "navigation"
         }
       ]
