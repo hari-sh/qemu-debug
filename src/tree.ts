@@ -54,6 +54,34 @@ const LED_PALETTE = [
   { name: 'Lime', color: '#84cc16' },
 ];
 
+const BULK_COPY_SCRIPT = `
+  document.addEventListener('copy', (e) => {
+    const active = document.activeElement;
+    if (active && active.tagName === 'INPUT') return;
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || !sel.rangeCount) return;
+    const range = sel.getRangeAt(0);
+    if (!range.intersectsNode(root)) return;
+    const rows = Array.from(root.querySelectorAll('.row')).filter((r) => range.intersectsNode(r));
+    if (rows.length <= 1 && range.startContainer === range.endContainer) return;
+    const lines = [];
+    for (const r of rows) {
+      const parts = [];
+      for (const child of r.querySelectorAll('.name, .value, .addr, .val')) {
+        if (!range.intersectsNode(child)) continue;
+        let text = child.textContent || '';
+        if (child.classList.contains('name') || child.classList.contains('addr')) text += ':';
+        parts.push(text);
+      }
+      if (parts.length) lines.push(parts.join('  '));
+    }
+    if (lines.length && e.clipboardData) {
+      e.clipboardData.setData('text/plain', lines.join('\\n'));
+      e.preventDefault();
+    }
+  });
+`;
+
 /**
  * Webview view rendering CPU registers styled like VS Code Variables with inline editing.
  */
@@ -155,9 +183,9 @@ export class QemuRegistersViewProvider implements vscode.WebviewViewProvider {
       color: var(--vscode-foreground);
       font-family: var(--vscode-font-family);
       font-size: 13px;
-      user-select: none;
     }
     .led-strip {
+      user-select: none;
       display: none;
       position: sticky;
       top: 0;
@@ -208,9 +236,17 @@ export class QemuRegistersViewProvider implements vscode.WebviewViewProvider {
     }
     .list {
       display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
+      grid-template-columns: repeat(3, minmax(max-content, 1fr));
+      align-items: start;
       column-gap: 6px;
       padding: 2px 6px;
+      overflow-x: auto;
+      user-select: text;
+    }
+    .col {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
     }
     .row {
       display: flex;
@@ -220,7 +256,7 @@ export class QemuRegistersViewProvider implements vscode.WebviewViewProvider {
       gap: 4px;
       min-width: 0;
       border-radius: 2px;
-      cursor: default;
+      cursor: text;
       font-family: var(--vscode-editor-font-family, monospace);
       font-size: 11.5px;
     }
@@ -277,68 +313,80 @@ export class QemuRegistersViewProvider implements vscode.WebviewViewProvider {
     let current = [];
     let editingName = null;
 
+    function buildRow(reg) {
+      const displayName = reg.label || reg.name;
+      const row = document.createElement('div');
+      row.className = 'row';
+      const parsed = parseInt(reg.value, 16);
+      row.title = Number.isNaN(parsed)
+        ? reg.name + ': ' + reg.value
+        : reg.name + ': ' + reg.value + ' (' + (parsed >>> 0) + ') — click value to edit';
+
+      const nameEl = document.createElement('span');
+      nameEl.className = 'name';
+      nameEl.textContent = displayName;
+      row.appendChild(nameEl);
+
+      if (editingName === reg.name) {
+        const input = document.createElement('input');
+        input.className = 'edit-input';
+        input.value = reg.value;
+        let finished = false;
+        const commit = () => {
+          if (finished) return;
+          finished = true;
+          const val = input.value.trim();
+          editingName = null;
+          if (val && val !== reg.value) {
+            vscode.postMessage({ type: 'writeRegister', name: reg.name, value: val });
+          }
+          render();
+        };
+        input.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') {
+            commit();
+          } else if (e.key === 'Escape') {
+            finished = true;
+            editingName = null;
+            render();
+          }
+        });
+        input.addEventListener('blur', commit);
+        row.appendChild(input);
+        setTimeout(() => { input.focus(); input.select(); }, 0);
+      } else {
+        const valEl = document.createElement('span');
+        valEl.className = 'value';
+        valEl.textContent = reg.value;
+        valEl.addEventListener('click', () => {
+          const sel = window.getSelection();
+          if (sel && sel.toString().length > 0) return;
+          editingName = reg.name;
+          render();
+        });
+        row.appendChild(valEl);
+      }
+      return row;
+    }
+
     function render() {
       if (!current.length) {
         root.innerHTML = '<div class="empty">Start debugging and pause target to view registers.</div>';
         return;
       }
       root.innerHTML = '';
-      for (const reg of current) {
-        const displayName = reg.label || reg.name;
-        const row = document.createElement('div');
-        row.className = 'row';
-        const parsed = parseInt(reg.value, 16);
-        row.title = Number.isNaN(parsed)
-          ? reg.name + ': ' + reg.value
-          : reg.name + ': ' + reg.value + ' (' + (parsed >>> 0) + ') — click value to edit';
-
-        const nameEl = document.createElement('span');
-        nameEl.className = 'name';
-        nameEl.textContent = displayName;
-        row.appendChild(nameEl);
-
-        if (editingName === reg.name) {
-          const input = document.createElement('input');
-          input.className = 'edit-input';
-          input.value = reg.value;
-          let finished = false;
-          const commit = () => {
-            if (finished) return;
-            finished = true;
-            const val = input.value.trim();
-            editingName = null;
-            if (val && val !== reg.value) {
-              vscode.postMessage({ type: 'writeRegister', name: reg.name, value: val });
-            }
-            render();
-          };
-          input.addEventListener('keydown', (e) => {
-            if (e.key === 'Enter') {
-              commit();
-            } else if (e.key === 'Escape') {
-              finished = true;
-              editingName = null;
-              render();
-            }
-          });
-          input.addEventListener('blur', commit);
-          row.appendChild(input);
-          setTimeout(() => { input.focus(); input.select(); }, 0);
-        } else {
-          const valEl = document.createElement('span');
-          valEl.className = 'value';
-          valEl.textContent = reg.value;
-          valEl.addEventListener('click', () => {
-            editingName = reg.name;
-            render();
-          });
-          row.appendChild(valEl);
-          row.addEventListener('dblclick', () => {
-            editingName = reg.name;
-            render();
-          });
+      const base = Math.floor(current.length / 3);
+      const rem = current.length % 3;
+      let offset = 0;
+      for (let c = 0; c < 3; c++) {
+        const count = base + (c < rem ? 1 : 0);
+        const colEl = document.createElement('div');
+        colEl.className = 'col';
+        for (let i = 0; i < count; i++) {
+          colEl.appendChild(buildRow(current[offset + i]));
         }
-        root.appendChild(row);
+        offset += count;
+        root.appendChild(colEl);
       }
     }
 
@@ -368,6 +416,7 @@ export class QemuRegistersViewProvider implements vscode.WebviewViewProvider {
       if (!editingName) render();
     });
 
+    ${BULK_COPY_SCRIPT}
     vscode.postMessage({ type: 'ready' });
     render();
   </script>
@@ -384,7 +433,6 @@ interface MemoryWord {
 interface MemoryRow {
   address: string;
   words: MemoryWord[];
-  ascii: string;
 }
 
 /**
@@ -568,7 +616,6 @@ export class QemuMemoryViewProvider implements vscode.WebviewViewProvider {
       color: var(--vscode-foreground);
       font-family: var(--vscode-font-family);
       font-size: 12px;
-      user-select: none;
     }
     .bar {
       display: flex;
@@ -579,6 +626,7 @@ export class QemuMemoryViewProvider implements vscode.WebviewViewProvider {
       border-bottom: 1px solid var(--vscode-panel-border, rgba(128, 128, 128, 0.2));
     }
     .mode-select {
+      user-select: none;
       flex-shrink: 0;
       height: 22px;
       padding: 0 4px;
@@ -611,6 +659,7 @@ export class QemuMemoryViewProvider implements vscode.WebviewViewProvider {
       border-color: var(--vscode-focusBorder, #007fd4);
     }
     .go-btn {
+      user-select: none;
       flex-shrink: 0;
       height: 22px;
       padding: 0 8px;
@@ -642,6 +691,7 @@ export class QemuMemoryViewProvider implements vscode.WebviewViewProvider {
     .list {
       padding: 2px 0;
       overflow-x: auto;
+      user-select: text;
     }
     .row {
       display: flex;
@@ -649,6 +699,7 @@ export class QemuMemoryViewProvider implements vscode.WebviewViewProvider {
       height: 22px;
       padding: 0 8px;
       gap: 6px;
+      cursor: text;
       font-family: var(--vscode-editor-font-family, monospace);
       font-size: 11.5px;
     }
@@ -682,14 +733,6 @@ export class QemuMemoryViewProvider implements vscode.WebviewViewProvider {
     }
     .val:hover {
       background: var(--vscode-editor-selectionBackground, rgba(128, 128, 128, 0.2));
-    }
-    .ascii {
-      color: var(--vscode-descriptionForeground);
-      white-space: pre;
-      flex-shrink: 0;
-    }
-    @media (max-width: 330px) {
-      .ascii { display: none; }
     }
     .edit-input {
       width: 100%;
@@ -806,10 +849,8 @@ export class QemuMemoryViewProvider implements vscode.WebviewViewProvider {
             valEl.textContent = word.wordHex;
             valEl.title = word.address + ': ' + word.wordHex + ' — click to edit';
             valEl.addEventListener('click', () => {
-              editingAddr = word.address;
-              render();
-            });
-            valEl.addEventListener('dblclick', () => {
+              const sel = window.getSelection();
+              if (sel && sel.toString().length > 0) return;
               editingAddr = word.address;
               render();
             });
@@ -817,12 +858,6 @@ export class QemuMemoryViewProvider implements vscode.WebviewViewProvider {
           }
         }
         row.appendChild(wordsEl);
-
-        const asciiEl = document.createElement('span');
-        asciiEl.className = 'ascii';
-        asciiEl.textContent = rowData.ascii;
-        row.appendChild(asciiEl);
-
         root.appendChild(row);
       }
     }
@@ -854,6 +889,7 @@ export class QemuMemoryViewProvider implements vscode.WebviewViewProvider {
       if (!editingAddr) render();
     });
 
+    ${BULK_COPY_SCRIPT}
     vscode.postMessage({ type: 'ready' });
     render();
   </script>
@@ -934,12 +970,10 @@ function formatMemoryRows(baseAddress: string, hexBytes: string, columns = DEFAU
   for (let offset = 0; offset + hexCharsPerRow <= hexBytes.length; offset += hexCharsPerRow) {
     const rowBase = (base + offset / 2) >>> 0;
     const words: MemoryWord[] = [];
-    let ascii = '';
     for (let w = 0; w < cols; w++) {
       const chunk = hexBytes.slice(offset + w * 8, offset + (w + 1) * 8);
       const bytes = chunk.match(/.{2}/g)!.map((b) => parseInt(b, 16));
       const word = ((bytes[3] << 24) | (bytes[2] << 16) | (bytes[1] << 8) | bytes[0]) >>> 0;
-      ascii += bytes.map((b) => (b >= 32 && b <= 126 ? String.fromCharCode(b) : '.')).join('');
       words.push({
         address: `0x${((rowBase + w * 4) >>> 0).toString(16).padStart(8, '0')}`,
         wordHex: `0x${word.toString(16).padStart(8, '0')}`,
@@ -948,7 +982,6 @@ function formatMemoryRows(baseAddress: string, hexBytes: string, columns = DEFAU
     rows.push({
       address: `0x${rowBase.toString(16).padStart(8, '0')}`,
       words,
-      ascii,
     });
   }
   return rows;
