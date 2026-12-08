@@ -180,6 +180,10 @@ export function activate(context: vscode.ExtensionContext) {
       if (!activeAdapter) throw new Error('No active QEMU debug session.');
       await activeAdapter.writeRegister(name, value);
     },
+    onWriteVariable: async (name, value) => {
+      if (!activeAdapter) throw new Error('No active QEMU debug session.');
+      await activeAdapter.writeVariable(name, value);
+    },
     onReadMemory: async (address) => {
       if (!activeAdapter) throw new Error('No active QEMU debug session.');
       const addr = normalizeAddress(address);
@@ -201,6 +205,9 @@ export function activate(context: vscode.ExtensionContext) {
   context.subscriptions.push(
     views,
     vscode.window.registerWebviewViewProvider('qemu-m3.registersView', views.registersProvider, {
+      webviewOptions: { retainContextWhenHidden: true },
+    }),
+    vscode.window.registerWebviewViewProvider('qemu-m3.variablesView', views.variablesProvider, {
       webviewOptions: { retainContextWhenHidden: true },
     }),
     vscode.window.registerWebviewViewProvider('qemu-m3.memoryView', views.memoryProvider, {

@@ -2,7 +2,7 @@
   "name": "qemu-debug",
   "displayName": "qemu-debug",
   "description": "QEMU Cortex-M3 debugging for mps2-an385",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "publisher": "harikalyan",
   "icon": "media/icon.png",
   "repository": {
@@ -18,7 +18,8 @@
   "activationEvents": [
     "onDebug",
     "onView:qemu-m3.memoryView",
-    "onView:qemu-m3.registersView"
+    "onView:qemu-m3.registersView",
+    "onView:qemu-m3.variablesView"
   ],
   "main": "./dist/extension.js",
   "contributes": {
@@ -203,6 +204,11 @@
         {
           "id": "qemu-m3.memoryView",
           "name": "Memory",
+          "type": "webview"
+        },
+        {
+          "id": "qemu-m3.variablesView",
+          "name": "Active Scope",
           "type": "webview"
         }
       ]

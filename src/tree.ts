@@ -11,8 +11,16 @@ export interface LedState {
   rawValue?: number;
 }
 
+export interface VariableEntry {
+  name: string;
+  value: string;
+  scope: 'local' | 'global';
+  funcName?: string;
+}
+
 export interface DebugViewSink {
   setRegisters(registers: RegisterEntry[]): void;
+  setVariables(variables: VariableEntry[]): void;
   setLeds(leds: LedState): void;
   setMemoryLayout(rows?: number, columns?: number): void;
   setMemoryHex(address: string, hexBytes: string): void;
@@ -23,6 +31,7 @@ export interface DebugViewSink {
 
 export interface ViewActionHandler {
   onWriteRegister(name: string, value: string): Promise<void>;
+  onWriteVariable(name: string, value: string): Promise<void>;
   onReadMemory(address: string): Promise<void>;
   onFollowRegister(register?: string): Promise<void>;
   onWriteMemory(address: string, value: string): Promise<void>;
@@ -88,8 +97,6 @@ const BULK_COPY_SCRIPT = `
 export class QemuRegistersViewProvider implements vscode.WebviewViewProvider {
   private view?: vscode.WebviewView;
   private registers: RegisterEntry[] = [];
-  private ledsRaw?: number;
-  private ledsActive = false;
   private error?: string;
 
   constructor(private readonly getHandler: () => ViewActionHandler | undefined) {}
@@ -129,12 +136,6 @@ export class QemuRegistersViewProvider implements vscode.WebviewViewProvider {
     this.postState();
   }
 
-  updateLeds(rawValue?: number, active = true) {
-    this.ledsRaw = rawValue;
-    this.ledsActive = active;
-    this.postLeds();
-  }
-
   setError(error: string) {
     this.error = error;
     this.postState();
@@ -150,25 +151,10 @@ export class QemuRegistersViewProvider implements vscode.WebviewViewProvider {
       })),
       error: this.error,
     });
-    this.postLeds();
-  }
-
-  private postLeds() {
-    void this.view?.webview.postMessage({
-      type: 'leds',
-      active: this.ledsActive,
-      rawValue: this.ledsRaw,
-    });
   }
 
   private renderHtml(): string {
     const nonce = crypto.randomBytes(16).toString('hex');
-    const ledsHtml = LED_PALETTE.map((led, i) => {
-      const isOn = this.ledsRaw !== undefined && ((this.ledsRaw >>> 0) & (1 << i)) !== 0;
-      const cls = isOn ? 'led on' : 'led';
-      const title = `LED ${i} (${led.name}): ${isOn ? 'ON' : 'OFF'}`;
-      return `<span class="${cls}" data-index="${i}" data-name="${led.name}" style="--led:${led.color}" title="${title}"></span>`;
-    }).join('');
 
     return `<!DOCTYPE html>
 <html lang="en">
@@ -183,39 +169,6 @@ export class QemuRegistersViewProvider implements vscode.WebviewViewProvider {
       color: var(--vscode-foreground);
       font-family: var(--vscode-font-family);
       font-size: 13px;
-    }
-    .led-strip {
-      user-select: none;
-      display: none;
-      position: sticky;
-      top: 0;
-      z-index: 1;
-      align-items: center;
-      justify-content: space-between;
-      flex-wrap: nowrap;
-      gap: 6px;
-      height: 26px;
-      padding: 0 14px;
-      background: var(--vscode-sideBar-background);
-      border-bottom: 1px solid var(--vscode-sideBarSectionHeader-border, rgba(128, 128, 128, 0.2));
-    }
-    .led-strip.active {
-      display: flex;
-    }
-    .led {
-      width: 13px;
-      height: 13px;
-      min-width: 10px;
-      aspect-ratio: 1;
-      border-radius: 50%;
-      background: color-mix(in srgb, var(--led) 15%, transparent);
-      border: 1.5px solid color-mix(in srgb, var(--led) 45%, transparent);
-      transition: background 100ms ease, border-color 100ms ease;
-    }
-    .led.on {
-      background: var(--led);
-      border-color: var(--led);
-      box-shadow: none;
     }
     .error {
       display: none;
@@ -301,13 +254,10 @@ export class QemuRegistersViewProvider implements vscode.WebviewViewProvider {
   </style>
 </head>
 <body>
-  <div id="ledStrip" class="led-strip${this.ledsActive ? ' active' : ''}">${ledsHtml}</div>
   <div id="error" class="error"></div>
   <div id="root" class="list"></div>
   <script nonce="${nonce}">
     const vscode = acquireVsCodeApi();
-    const ledStrip = document.getElementById('ledStrip');
-    const leds = Array.from(ledStrip.querySelectorAll('.led'));
     const root = document.getElementById('root');
     const errEl = document.getElementById('error');
     let current = [];
@@ -392,20 +342,7 @@ export class QemuRegistersViewProvider implements vscode.WebviewViewProvider {
 
     window.addEventListener('message', (event) => {
       const msg = event.data;
-      if (!msg) return;
-      if (msg.type === 'leds') {
-        ledStrip.classList.toggle('active', Boolean(msg.active));
-        const val = typeof msg.rawValue === 'number' ? (msg.rawValue >>> 0) : null;
-        for (const el of leds) {
-          const idx = Number(el.dataset.index);
-          const name = el.dataset.name;
-          const on = val !== null && ((val & (1 << idx)) !== 0);
-          el.classList.toggle('on', on);
-          el.title = 'LED ' + idx + ' (' + name + '): ' + (on ? 'ON' : 'OFF');
-        }
-        return;
-      }
-      if (msg.type !== 'state') return;
+      if (!msg || msg.type !== 'state') return;
       if (msg.error) {
         errEl.textContent = msg.error;
         errEl.classList.add('visible');
@@ -864,7 +801,20 @@ export class QemuMemoryViewProvider implements vscode.WebviewViewProvider {
 
     window.addEventListener('message', (event) => {
       const msg = event.data;
-      if (!msg || msg.type !== 'state') return;
+      if (!msg) return;
+      if (msg.type === 'leds') {
+        ledStrip.classList.toggle('active', Boolean(msg.active));
+        const val = typeof msg.rawValue === 'number' ? (msg.rawValue >>> 0) : null;
+        for (const el of leds) {
+          const idx = Number(el.dataset.index);
+          const name = el.dataset.name;
+          const on = val !== null && ((val & (1 << idx)) !== 0);
+          el.classList.toggle('on', on);
+          el.title = 'LED ' + idx + ' (' + name + '): ' + (on ? 'ON' : 'OFF');
+        }
+        return;
+      }
+      if (msg.type !== 'state') return;
       currentFollow = msg.followRegister || '';
       if (document.activeElement !== modeSelect) {
         modeSelect.value = currentFollow;
@@ -899,12 +849,406 @@ export class QemuMemoryViewProvider implements vscode.WebviewViewProvider {
 }
 
 /**
- * Coordinates the Registers (with pinned LED strip) and Memory sidebar views.
+ * Webview view rendering local variables and function-accessed globals with
+ * drag-copy support and per-variable Hex/Decimal toggling on name click.
+ */
+export class QemuVariablesViewProvider implements vscode.WebviewViewProvider {
+  private view?: vscode.WebviewView;
+  private variables: VariableEntry[] = [];
+  private decimalKeys = new Set<string>();
+  private hasSession = false;
+  private ledsRaw?: number;
+  private ledsActive = false;
+  private error?: string;
+
+  constructor(private readonly getHandler: () => ViewActionHandler | undefined) {}
+
+  resolveWebviewView(webviewView: vscode.WebviewView) {
+    this.view = webviewView;
+    webviewView.webview.options = { enableScripts: true };
+    webviewView.webview.html = this.renderHtml();
+    webviewView.webview.onDidReceiveMessage(async (msg) => {
+      if (!msg) return;
+      if (msg.type === 'ready') {
+        this.postState();
+      } else if (msg.type === 'toggleBase' && typeof msg.key === 'string') {
+        if (this.decimalKeys.has(msg.key)) {
+          this.decimalKeys.delete(msg.key);
+        } else {
+          this.decimalKeys.add(msg.key);
+        }
+        this.postState();
+      } else if (msg.type === 'writeVariable' && typeof msg.name === 'string') {
+        const handler = this.getHandler();
+        if (!handler) {
+          this.setError('Start debugging and pause target to edit variables.');
+          return;
+        }
+        try {
+          this.error = undefined;
+          await handler.onWriteVariable(String(msg.name), String(msg.value ?? ''));
+        } catch (err) {
+          this.setError(err instanceof Error ? err.message : String(err));
+        }
+      }
+    });
+    webviewView.onDidDispose(() => {
+      if (this.view === webviewView) this.view = undefined;
+    });
+    this.postState();
+  }
+
+  update(variables: VariableEntry[]) {
+    this.hasSession = true;
+    this.variables = variables;
+    this.error = undefined;
+    this.postState();
+  }
+
+  clear() {
+    this.hasSession = false;
+    this.variables = [];
+    this.decimalKeys.clear();
+    this.ledsRaw = undefined;
+    this.ledsActive = false;
+    this.error = undefined;
+    this.postState();
+  }
+
+  updateLeds(rawValue?: number, active = true) {
+    this.ledsRaw = rawValue;
+    this.ledsActive = active;
+    this.postLeds();
+  }
+
+  setError(error: string) {
+    this.error = error;
+    this.postState();
+  }
+
+  private postState() {
+    void this.view?.webview.postMessage({
+      type: 'state',
+      hasSession: this.hasSession,
+      error: this.error,
+      variables: this.variables.map((v) => {
+        const key = `${v.funcName || ''}:${v.scope}:${v.name}`;
+        const formatted = formatNumericVariable(v.value);
+        const toggleable = Boolean(formatted);
+        const isDecimal = toggleable && this.decimalKeys.has(key);
+        const displayValue = formatted ? (isDecimal ? formatted.dec : formatted.hex) : v.value;
+        const editable = !v.value.trim().startsWith('{');
+        return {
+          key,
+          name: v.name,
+          scope: v.scope,
+          value: displayValue,
+          editValue: formatEditableVariableValue(displayValue),
+          toggleable,
+          isDecimal,
+          editable,
+        };
+      }),
+    });
+    this.postLeds();
+  }
+
+  private postLeds() {
+    void this.view?.webview.postMessage({
+      type: 'leds',
+      active: this.ledsActive,
+      rawValue: this.ledsRaw,
+    });
+  }
+
+  private renderHtml(): string {
+    const nonce = crypto.randomBytes(16).toString('hex');
+    const ledsHtml = LED_PALETTE.map((led, i) => {
+      const isOn = this.ledsRaw !== undefined && ((this.ledsRaw >>> 0) & (1 << i)) !== 0;
+      const cls = isOn ? 'led on' : 'led';
+      const title = `LED ${i} (${led.name}): ${isOn ? 'ON' : 'OFF'}`;
+      return `<span class="${cls}" data-index="${i}" data-name="${led.name}" style="--led:${led.color}" title="${title}"></span>`;
+    }).join('');
+    return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}';" />
+  <style>
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      color: var(--vscode-foreground);
+      font-family: var(--vscode-font-family);
+      font-size: 13px;
+    }
+    .led-strip {
+      user-select: none;
+      display: none;
+      position: sticky;
+      top: 0;
+      z-index: 1;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: nowrap;
+      gap: 6px;
+      height: 26px;
+      padding: 0 14px;
+      background: var(--vscode-sideBar-background);
+      border-bottom: 1px solid var(--vscode-sideBarSectionHeader-border, rgba(128, 128, 128, 0.2));
+    }
+    .led-strip.active {
+      display: flex;
+    }
+    .led {
+      width: 13px;
+      height: 13px;
+      min-width: 10px;
+      aspect-ratio: 1;
+      border-radius: 50%;
+      background: color-mix(in srgb, var(--led) 15%, transparent);
+      border: 1.5px solid color-mix(in srgb, var(--led) 45%, transparent);
+      transition: background 100ms ease, border-color 100ms ease;
+    }
+    .led.on {
+      background: var(--led);
+      border-color: var(--led);
+      box-shadow: none;
+    }
+    .error {
+      display: none;
+      margin: 4px 8px;
+      padding: 4px 8px;
+      border-radius: 3px;
+      font-size: 11px;
+      color: var(--vscode-errorForeground);
+      background: var(--vscode-inputValidation-errorBackground, rgba(255, 77, 79, 0.12));
+      border: 1px solid var(--vscode-inputValidation-errorBorder, #f14c4c);
+    }
+    .error.visible { display: block; }
+    .empty {
+      padding: 8px 12px;
+      color: var(--vscode-descriptionForeground);
+      font-size: 12px;
+    }
+    .list {
+      padding: 2px 6px;
+      overflow-x: auto;
+      user-select: text;
+    }
+    .row {
+      display: flex;
+      align-items: center;
+      height: 22px;
+      padding: 0 6px;
+      gap: 6px;
+      min-width: 0;
+      border-radius: 2px;
+      cursor: text;
+      font-family: var(--vscode-editor-font-family, monospace);
+      font-size: 11.5px;
+    }
+    .row:hover {
+      background: var(--vscode-list-hoverBackground);
+    }
+    .name {
+      color: var(--vscode-debugTokenExpression-name, #9cdcfe);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .name.toggleable {
+      cursor: pointer;
+    }
+    .name.toggleable:hover {
+      text-decoration: underline;
+    }
+    .name::after {
+      content: ':';
+      color: var(--vscode-foreground);
+    }
+    .value {
+      color: var(--vscode-debugTokenExpression-number, #b5cea8);
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      padding: 1px 3px;
+      border-radius: 2px;
+      flex: 1;
+    }
+    .value.editable {
+      cursor: text;
+    }
+    .value.editable:hover {
+      background: var(--vscode-editor-selectionBackground, rgba(128, 128, 128, 0.2));
+    }
+    .edit-input {
+      flex: 1;
+      min-width: 0;
+      height: 19px;
+      padding: 0 4px;
+      border: 1px solid var(--vscode-focusBorder, #007fd4);
+      border-radius: 2px;
+      background: var(--vscode-input-background);
+      color: var(--vscode-input-foreground);
+      font-family: var(--vscode-editor-font-family, monospace);
+      font-size: 11.5px;
+      outline: none;
+    }
+    .tag {
+      color: var(--vscode-descriptionForeground);
+      font-size: 10px;
+      opacity: 0.75;
+      white-space: nowrap;
+      flex-shrink: 0;
+      user-select: none;
+    }
+  </style>
+</head>
+<body>
+  <div id="ledStrip" class="led-strip${this.ledsActive ? ' active' : ''}">${ledsHtml}</div>
+  <div id="error" class="error"></div>
+  <div id="root" class="list"></div>
+  <script nonce="${nonce}">
+    const vscode = acquireVsCodeApi();
+    const ledStrip = document.getElementById('ledStrip');
+    const leds = Array.from(ledStrip.querySelectorAll('.led'));
+    const errEl = document.getElementById('error');
+    const root = document.getElementById('root');
+    let current = [];
+    let activeSession = false;
+    let editingKey = null;
+
+    function render() {
+      if (!current.length) {
+        const msg = activeSession
+          ? 'No local or accessed global variables in this function.'
+          : 'Start debugging and pause target to inspect active scope.';
+        root.innerHTML = '<div class="empty">' + msg + '</div>';
+        return;
+      }
+      root.innerHTML = '';
+      for (const item of current) {
+        const row = document.createElement('div');
+        row.className = 'row';
+
+        const nameEl = document.createElement('span');
+        nameEl.className = item.toggleable ? 'name toggleable' : 'name';
+        nameEl.textContent = item.name;
+        if (item.toggleable) {
+          nameEl.title = item.isDecimal
+            ? 'Decimal — click name to switch to hex'
+            : 'Hex — click name to switch to decimal';
+          nameEl.addEventListener('click', () => {
+            const sel = window.getSelection();
+            if (sel && sel.toString().length > 0) return;
+            vscode.postMessage({ type: 'toggleBase', key: item.key });
+          });
+        }
+        row.appendChild(nameEl);
+
+        if (editingKey === item.key && item.editable) {
+          const input = document.createElement('input');
+          input.className = 'edit-input';
+          input.value = item.editValue;
+          let finished = false;
+          const commit = () => {
+            if (finished) return;
+            finished = true;
+            const val = input.value.trim();
+            editingKey = null;
+            if (val && val !== item.editValue) {
+              vscode.postMessage({ type: 'writeVariable', name: item.name, value: val });
+            }
+            render();
+          };
+          input.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') {
+              commit();
+            } else if (e.key === 'Escape') {
+              finished = true;
+              editingKey = null;
+              render();
+            }
+          });
+          input.addEventListener('blur', commit);
+          row.appendChild(input);
+          setTimeout(() => { input.focus(); input.select(); }, 0);
+        } else {
+          const valEl = document.createElement('span');
+          valEl.className = item.editable ? 'value editable' : 'value';
+          valEl.textContent = item.value;
+          valEl.title = item.editable
+            ? item.name + ': ' + item.value + ' — click value to edit'
+            : item.name + ': ' + item.value;
+          if (item.editable) {
+            valEl.addEventListener('click', () => {
+              const sel = window.getSelection();
+              if (sel && sel.toString().length > 0) return;
+              editingKey = item.key;
+              render();
+            });
+          }
+          row.appendChild(valEl);
+        }
+
+        if (item.scope === 'global') {
+          const tagEl = document.createElement('span');
+          tagEl.className = 'tag';
+          tagEl.textContent = 'global';
+          row.appendChild(tagEl);
+        }
+
+        root.appendChild(row);
+      }
+    }
+
+    window.addEventListener('message', (event) => {
+      const msg = event.data;
+      if (!msg) return;
+      if (msg.type === 'leds') {
+        ledStrip.classList.toggle('active', Boolean(msg.active));
+        const val = typeof msg.rawValue === 'number' ? (msg.rawValue >>> 0) : null;
+        for (const el of leds) {
+          const idx = Number(el.dataset.index);
+          const name = el.dataset.name;
+          const on = val !== null && ((val & (1 << idx)) !== 0);
+          el.classList.toggle('on', on);
+          el.title = 'LED ' + idx + ' (' + name + '): ' + (on ? 'ON' : 'OFF');
+        }
+        return;
+      }
+      if (msg.type !== 'state') return;
+      if (msg.error) {
+        errEl.textContent = msg.error;
+        errEl.classList.add('visible');
+      } else {
+        errEl.classList.remove('visible');
+      }
+      activeSession = Boolean(msg.hasSession);
+      if (!activeSession) editingKey = null;
+      current = Array.isArray(msg.variables) ? msg.variables : [];
+      if (!editingKey) render();
+    });
+
+    ${BULK_COPY_SCRIPT}
+    vscode.postMessage({ type: 'ready' });
+    render();
+  </script>
+</body>
+</html>`;
+  }
+}
+
+/**
+ * Coordinates the Registers, Memory, and Active Scope (with pinned LED strip) sidebar views.
  */
 export class QemuDebugViews implements DebugViewSink, vscode.Disposable {
   private actionHandler?: ViewActionHandler;
 
   readonly registersProvider = new QemuRegistersViewProvider(() => this.actionHandler);
+  readonly variablesProvider = new QemuVariablesViewProvider(() => this.actionHandler);
   readonly memoryProvider = new QemuMemoryViewProvider(() => this.actionHandler);
 
   setActionHandler(handler?: ViewActionHandler) {
@@ -915,8 +1259,12 @@ export class QemuDebugViews implements DebugViewSink, vscode.Disposable {
     this.registersProvider.update(registers);
   }
 
+  setVariables(variables: VariableEntry[]) {
+    this.variablesProvider.update(variables);
+  }
+
   setLeds(leds: LedState) {
-    this.registersProvider.updateLeds(leds.rawValue, true);
+    this.variablesProvider.updateLeds(leds.rawValue, true);
   }
 
   setMemoryLayout(rows?: number, columns?: number) {
@@ -937,7 +1285,7 @@ export class QemuDebugViews implements DebugViewSink, vscode.Disposable {
 
   clearSession() {
     this.registersProvider.update([]);
-    this.registersProvider.updateLeds(undefined, false);
+    this.variablesProvider.clear();
     this.memoryProvider.clear();
   }
 
@@ -948,6 +1296,35 @@ export function normalizeAddress(input: string): string | undefined {
   const num = Number(input.trim());
   if (!Number.isFinite(num) || num < 0) return undefined;
   return `0x${(num >>> 0).toString(16).padStart(8, '0')}`;
+}
+
+function formatNumericVariable(rawValue: string): { hex: string; dec: string } | undefined {
+  const trimmed = rawValue.trim();
+  const intMatch = trimmed.match(/^(-?\d+)(\s+'[^']*')?$/);
+  if (intMatch) {
+    const dec = intMatch[1];
+    const suffix = intMatch[2] || '';
+    const n = BigInt(dec);
+    const bits = n >= -0x80000000n && n <= 0xffffffffn ? 32 : 64;
+    const hex = `0x${BigInt.asUintN(bits, n).toString(16).padStart(bits / 4, '0')}`;
+    return { hex: `${hex}${suffix}`, dec: `${dec}${suffix}` };
+  }
+  const hexMatch = trimmed.match(/^(0x[0-9a-fA-F]+)(\s+'[^']*')?$/);
+  if (hexMatch) {
+    const suffix = hexMatch[2] || '';
+    const n = BigInt(hexMatch[1]);
+    return { hex: trimmed, dec: `${n.toString(10)}${suffix}` };
+  }
+  return undefined;
+}
+
+function formatEditableVariableValue(displayValue: string): string {
+  const trimmed = displayValue.trim();
+  const charSuffix = trimmed.match(/^(-?\d+|0x[0-9a-fA-F]+)\s+'[^']*'$/);
+  if (charSuffix) return charSuffix[1];
+  const ptrSuffix = trimmed.match(/^(0x[0-9a-fA-F]+)\s+<[^>]+>$/);
+  if (ptrSuffix) return ptrSuffix[1];
+  return trimmed;
 }
 
 function formatHexWord(value: string): string {

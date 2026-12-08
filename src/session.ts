@@ -5,7 +5,7 @@ import * as net from 'net';
 import * as path from 'path';
 import treeKill = require('tree-kill');
 import { MIObject, MIParser, MIRecord, MIValue } from './mi';
-import { DebugViewSink, RegisterEntry } from './tree';
+import { DebugViewSink, RegisterEntry, VariableEntry } from './tree';
 
 export type DisassemblyMode = 'side' | 'bottom' | 'off';
 
@@ -36,6 +36,18 @@ interface DAPDisassembledInstruction {
   symbol?: string;
   location?: { name: string; path: string };
   line?: number;
+  endLine?: number;
+}
+
+interface DisassembleChunk {
+  insns: DAPDisassembledInstruction[];
+  trailingPending?: { path: string; startLine: number };
+}
+
+interface GlobalSymbolInfo {
+  name: string;
+  fullname?: string;
+  isStatic: boolean;
 }
 
 const MACHINE_CODE_MAX_WIDTH = 11;
@@ -66,7 +78,8 @@ export class QemuDebugAdapter implements vscode.DebugAdapter {
   private breakpointsByFile = new Map<string, number[]>();
   private instructionBreakpointIds: number[] = [];
   private registerNames: string[] = [];
-  private frameLocations = new Map<number, { path: string; line: number }>();
+  private globalSymbols?: GlobalSymbolInfo[];
+  private frameLocations = new Map<number, { path: string; line: number; func?: string }>();
   private stopSeq = 0;
   private stopNotifyTimer?: NodeJS.Timeout;
   private activeFrameId = 0;
@@ -194,6 +207,7 @@ export class QemuDebugAdapter implements vscode.DebugAdapter {
               { name: 'Locals', variablesReference: LOCALS_SCOPE_REF, expensive: false },
             ],
           });
+          void this.refreshVariablesView();
           break;
         case 'variables':
           await this.handleVariables(m);
@@ -695,7 +709,7 @@ export class QemuDebugAdapter implements vscode.DebugAdapter {
     this.frameLocations.clear();
     for (const sf of stackFrames) {
       if (sf.source?.path && fs.existsSync(sf.source.path)) {
-        this.frameLocations.set(sf.id, { path: sf.source.path, line: Math.max(1, sf.line || 1) });
+        this.frameLocations.set(sf.id, { path: sf.source.path, line: Math.max(1, sf.line || 1), func: sf.name });
       }
     }
     if (this.stopNotifyTimer) clearTimeout(this.stopNotifyTimer);
@@ -756,7 +770,114 @@ export class QemuDebugAdapter implements vscode.DebugAdapter {
       // Ignore if target cannot read LED register
     }
 
+    await this.refreshVariablesView();
     await this.refreshMemoryView();
+  }
+
+  async refreshVariablesView(): Promise<void> {
+    if (!this.views || this.status !== 'Stopped' || this.terminated) return;
+    try {
+      const frameId = this.activeFrameId;
+      const varsRec = await this.mi(`stack-list-variables --thread 1 --frame ${frameId} --all-values`);
+      let frameInfo = this.frameLocations.get(frameId);
+      if (!frameInfo) {
+        const framesRec = await this.mi('stack-list-frames');
+        for (const entry of this.asArray(framesRec.results.stack)) {
+          const raw = this.asObject(entry);
+          const frame = raw?.frame ? this.asObject(raw.frame) : raw;
+          const level = frame?.level ? Number(this.asString(frame.level)) : 0;
+          const fullname = this.asString(frame?.fullname) || this.asString(frame?.file);
+          const line = Number(this.asString(frame?.line)) || 1;
+          const func = this.asString(frame?.func) || undefined;
+          if (fullname) {
+            this.frameLocations.set(level, { path: fullname, line: Math.max(1, line), func });
+          }
+        }
+        frameInfo = this.frameLocations.get(frameId);
+      }
+
+      const funcName = frameInfo?.func;
+      const locals: VariableEntry[] = [];
+      const localNames = new Set<string>();
+      for (const item of this.asArray(varsRec.results.variables)) {
+        const obj = this.asObject(item);
+        const name = this.asString(obj?.name);
+        if (!name) continue;
+        localNames.add(name);
+        locals.push({
+          name,
+          value: this.asString(obj?.value) || '{...}',
+          scope: 'local',
+          funcName,
+        });
+      }
+
+      const globals: VariableEntry[] = [];
+      if (frameInfo?.path) {
+        const symTable = await this.getGlobalSymbols();
+        const usedIds = extractFunctionIdentifiers(frameInfo.path, frameInfo.line);
+        const candidates = new Map<string, GlobalSymbolInfo>();
+        for (const sym of symTable) {
+          if (localNames.has(sym.name) || !usedIds.has(sym.name)) continue;
+          if (sym.isStatic) {
+            if (sym.fullname && path.resolve(this.root, sym.fullname) === path.resolve(this.root, frameInfo.path)) {
+              candidates.set(sym.name, sym);
+            }
+          } else if (!candidates.has(sym.name)) {
+            candidates.set(sym.name, sym);
+          }
+        }
+
+        for (const id of usedIds) {
+          const sym = candidates.get(id);
+          if (!sym) continue;
+          try {
+            const evalRec = await this.mi(`data-evaluate-expression --thread 1 --frame ${frameId} "${this.escapeMI(sym.name)}"`);
+            const val = this.asString(evalRec.results.value);
+            if (val) {
+              globals.push({ name: sym.name, value: val, scope: 'global', funcName });
+            }
+          } catch {
+            // Skip symbols that are not value expressions (e.g. types or optimized-out labels)
+          }
+        }
+      }
+
+      if (this.status === 'Stopped') {
+        this.views.setVariables([...locals, ...globals]);
+      }
+    } catch {
+      // Ignore transient read errors while stepping/resuming
+    }
+  }
+
+  private async getGlobalSymbols(): Promise<GlobalSymbolInfo[]> {
+    if (this.globalSymbols) return this.globalSymbols;
+    const out: GlobalSymbolInfo[] = [];
+    try {
+      const rec = await this.mi('symbol-info-variables');
+      const symsObj = this.asObject(rec.results.symbols);
+      for (const fileEntry of this.asArray(symsObj?.debug)) {
+        const fObj = this.asObject(fileEntry);
+        const fullname = this.asString(fObj?.fullname) || this.asString(fObj?.filename) || undefined;
+        for (const symItem of this.asArray(fObj?.symbols)) {
+          const sObj = this.asObject(symItem);
+          const name = this.asString(sObj?.name);
+          if (!name) continue;
+          const desc = this.asString(sObj?.description).trim();
+          out.push({ name, fullname, isStatic: desc.startsWith('static ') });
+        }
+      }
+      for (const symItem of this.asArray(symsObj?.nondebug)) {
+        const sObj = this.asObject(symItem);
+        const name = this.asString(sObj?.name);
+        if (name) out.push({ name, isStatic: false });
+      }
+    } catch {
+      // Older GDB builds without -symbol-info-variables gracefully show locals only
+    }
+    this.globalSymbols = out;
+    return out;
   }
 
   async refreshMemoryView(throwOnError = false): Promise<void> {
@@ -836,6 +957,23 @@ export class QemuDebugAdapter implements vscode.DebugAdapter {
     const addrHex = `0x${(addrNum >>> 0).toString(16)}`;
     const valHex = `0x${(value >>> 0).toString(16)}`;
     await this.mi(`interpreter-exec console "set {unsigned int}${addrHex} = ${valHex}"`);
+    await this.refreshPeripheralViews();
+  }
+
+  async writeVariable(name: string, rawValue: string): Promise<void> {
+    if (this.status !== 'Stopped') {
+      throw new Error('Target must be stopped before writing variables.');
+    }
+    const cleanName = name.trim();
+    if (!cleanName || !/^[a-zA-Z_$][a-zA-Z0-9_$.]*$/.test(cleanName)) {
+      throw new Error(`Invalid variable name: ${name}`);
+    }
+    const trimmed = rawValue.trim();
+    if (!trimmed) {
+      throw new Error(`Invalid value: ${rawValue}`);
+    }
+    await this.mi(`stack-select-frame ${this.activeFrameId}`);
+    await this.mi(`interpreter-exec console "set variable ${cleanName} = ${this.escapeMI(trimmed)}"`);
     await this.refreshPeripheralViews();
   }
 
@@ -929,12 +1067,14 @@ export class QemuDebugAdapter implements vscode.DebugAdapter {
     const forwardCount = insnOffset > 0 ? insnOffset + count : count;
     const endAddr = (targetAddr + forwardCount * 4) >>> 0;
 
-    const after = await this.disassembleBounded(targetAddr, endAddr, false);
+    const afterChunk = await this.disassembleBounded(targetAddr, endAddr, false);
+    const after = afterChunk.insns;
 
     let before: DAPDisassembledInstruction[] = [];
     if (insnOffset < 0 && targetAddr > 0) {
       const startAddr = Math.max(0, targetAddr - Math.abs(insnOffset) * 4) & ~1;
-      before = await this.disassembleBounded(startAddr, targetAddr, true);
+      let beforeChunk = await this.disassembleBounded(startAddr, targetAddr, true);
+      before = beforeChunk.insns;
       // If startAddr landed in unmapped/vector data, GDB omits src_and_asm_line for the whole chunk;
       // re-disassemble from the first function entry inside [startAddr, targetAddr) to restore source lines.
       if (before.length > 0 && !before.some((i) => i.location)) {
@@ -945,11 +1085,31 @@ export class QemuDebugAdapter implements vscode.DebugAdapter {
           if (Number.isFinite(codeStart) && codeStart < targetAddr) {
             const withSrc = await this.disassembleBounded(codeStart, targetAddr, true);
             const prefix = before.filter((i) => Number(i.address) < codeStart);
-            before = [...prefix, ...withSrc];
+            before = [...prefix, ...withSrc.insns];
+            beforeChunk = { insns: before, trailingPending: withSrc.trailingPending };
           }
         }
       }
       before = before.filter((i) => Number(i.address) < targetAddr);
+
+      // Carry pending multi-line header lines across the before/after boundary at targetAddr.
+      const pending = beforeChunk.trailingPending;
+      const firstAfter = after[0];
+      if (
+        pending &&
+        firstAfter?.location?.path === pending.path &&
+        firstAfter.line !== undefined &&
+        pending.startLine < firstAfter.line &&
+        firstAfter.line - pending.startLine <= 20
+      ) {
+        const origLine = firstAfter.line;
+        const origEnd = firstAfter.endLine ?? origLine;
+        for (const insn of after) {
+          if (insn.location?.path !== pending.path || insn.line !== origLine) break;
+          insn.line = pending.startLine;
+          insn.endLine = origEnd;
+        }
+      }
     }
 
     // Guarantee strictly ascending, duplicate-free addresses so VS Code's binary search locates targetAddr accurately.
@@ -959,6 +1119,10 @@ export class QemuDebugAdapter implements vscode.DebugAdapter {
       if (Number.isFinite(num)) byAddr.set(num, insn);
     }
     const allInsns = [...byAddr.entries()].sort((a, b) => a[0] - b[0]).map((e) => e[1]);
+
+    // Fill any consecutive non-blank lines (e.g. declarations, comments, multi-line statements)
+    // omitted between consecutive same-file source groups across GDB or before/after boundaries.
+    this.fillMissingSourceLines(allInsns);
 
     let sliced: DAPDisassembledInstruction[];
     if (insnOffset < 0) {
@@ -987,12 +1151,65 @@ export class QemuDebugAdapter implements vscode.DebugAdapter {
     this.reply(m, { instructions: sliced });
   }
 
+  private fillMissingSourceLines(insns: DAPDisassembledInstruction[]) {
+    const cache = new Map<string, string[] | null>();
+    const getLines = (filePath: string): string[] | null => {
+      if (!cache.has(filePath)) {
+        try {
+          cache.set(filePath, fs.readFileSync(filePath, 'utf8').split(/\r?\n/));
+        } catch {
+          cache.set(filePath, null);
+        }
+      }
+      return cache.get(filePath)!;
+    };
+
+    let prevGroupEnd: { path: string; line: number } | undefined;
+    for (let idx = 0; idx < insns.length; idx++) {
+      const cur = insns[idx];
+      if (!cur.location?.path || cur.line === undefined) continue;
+
+      const curPath = cur.location.path;
+      const curLine = cur.line;
+      const curEnd = cur.endLine ?? curLine;
+
+      if (prevGroupEnd && prevGroupEnd.path === curPath && curLine > prevGroupEnd.line + 1) {
+        const lines = getLines(curPath);
+        if (lines && curLine - prevGroupEnd.line <= 20) {
+          let startLine = curLine;
+          for (let l = curLine - 1; l > prevGroupEnd.line; l--) {
+            const trimmed = (lines[l - 1] ?? '').trim();
+            if (!trimmed || trimmed === '}') break;
+            startLine = l;
+          }
+          if (startLine < curLine) {
+            for (let j = idx; j < insns.length; j++) {
+              const item = insns[j];
+              if (item.location?.path !== curPath || item.line !== curLine) break;
+              item.line = startLine;
+              item.endLine = curEnd;
+            }
+          }
+        }
+      }
+
+      prevGroupEnd = { path: curPath, line: Math.max(curEnd, cur.endLine ?? cur.line) };
+      while (
+        idx + 1 < insns.length &&
+        insns[idx + 1].location?.path === curPath &&
+        insns[idx + 1].line === cur.line
+      ) {
+        idx++;
+      }
+    }
+  }
+
   private async disassembleBounded(
     startAddr: number,
     endAddr: number,
     alignFromEnd: boolean
-  ): Promise<DAPDisassembledInstruction[]> {
-    if (endAddr <= startAddr) return [];
+  ): Promise<DisassembleChunk> {
+    if (endAddr <= startAddr) return { insns: [] };
     try {
       return await this.disassembleRange(startAddr, endAddr);
     } catch (err) {
@@ -1009,7 +1226,7 @@ export class QemuDebugAdapter implements vscode.DebugAdapter {
         }
         let lo = 1;
         let hi = Math.floor((endAddr - startAddr) / 2);
-        let best: DAPDisassembledInstruction[] = [];
+        let best: DisassembleChunk = { insns: [] };
         while (lo <= hi) {
           const mid = Math.floor((lo + hi) / 2);
           try {
@@ -1024,7 +1241,7 @@ export class QemuDebugAdapter implements vscode.DebugAdapter {
 
       let lo = 0;
       let hi = Math.floor((endAddr - startAddr) / 2) - 1;
-      let best: DAPDisassembledInstruction[] = [];
+      let best: DisassembleChunk = { insns: [] };
       while (lo <= hi) {
         const mid = Math.floor((lo + hi) / 2);
         try {
@@ -1038,13 +1255,30 @@ export class QemuDebugAdapter implements vscode.DebugAdapter {
     }
   }
 
-  private async disassembleRange(startAddr: number, endAddr: number): Promise<DAPDisassembledInstruction[]> {
+  private async disassembleRange(startAddr: number, endAddr: number): Promise<DisassembleChunk> {
     const startHex = `0x${(startAddr >>> 0).toString(16)}`;
     const endHex = `0x${(endAddr >>> 0).toString(16)}`;
     const rec = await this.mi(`data-disassemble -s "${startHex}" -e "${endHex}" -- 5`);
     const out: DAPDisassembledInstruction[] = [];
+    const sourceLinesCache = new Map<string, string[] | null>();
 
-    const pushInsn = (asm: MIObject, location?: { name: string; path: string }, line?: number) => {
+    const readSourceLine = (filePath: string, lineNo: number): string | undefined => {
+      if (!sourceLinesCache.has(filePath)) {
+        try {
+          sourceLinesCache.set(filePath, fs.readFileSync(filePath, 'utf8').split(/\r?\n/));
+        } catch {
+          sourceLinesCache.set(filePath, null);
+        }
+      }
+      return sourceLinesCache.get(filePath)?.[lineNo - 1];
+    };
+
+    const pushInsn = (
+      asm: MIObject,
+      location?: { name: string; path: string },
+      line?: number,
+      endLine?: number
+    ) => {
       const addr = this.asString(asm.address);
       const inst = this.asString(asm.inst).replace(/\t+/g, ' ').trim();
       if (!addr || !inst) return;
@@ -1053,14 +1287,20 @@ export class QemuDebugAdapter implements vscode.DebugAdapter {
         ? `${opcodes.padEnd(MACHINE_CODE_MAX_WIDTH, ' ')}    ${inst}`
         : inst;
       const symbol = this.asString(asm['func-name']) || undefined;
-      out.push({
+      const entry: DAPDisassembledInstruction = {
         address: addr,
         instruction,
         symbol,
         location,
         line,
-      });
+      };
+      if (endLine !== undefined && line !== undefined && endLine > line) {
+        entry.endLine = endLine;
+      }
+      out.push(entry);
     };
+
+    let pending: { path: string; startLine: number } | undefined;
 
     for (const entry of this.asArray(rec.results.asm_insns)) {
       const group = this.asObject(entry);
@@ -1071,16 +1311,56 @@ export class QemuDebugAdapter implements vscode.DebugAdapter {
         const filePath = rawFile ? path.resolve(this.root, rawFile) : '';
         const location = filePath ? { name: path.basename(filePath), path: filePath } : undefined;
         const line = Number.isFinite(lineNo) && lineNo > 0 ? lineNo : undefined;
-        for (const item of this.asArray(src.line_asm_insn)) {
-          const asm = this.asObject(item);
-          if (asm) pushInsn(asm, location, line);
+        const asmItems = this.asArray(src.line_asm_insn)
+          .map((item) => this.asObject(item))
+          .filter((item): item is MIObject => Boolean(item));
+
+        if (asmItems.length === 0) {
+          if (filePath && line !== undefined) {
+            const text = readSourceLine(filePath, line);
+            const trimmed = text?.trim() ?? '';
+            // Preserve preceding declarations, comments, and multi-line statement headers
+            // that produced no standalone opcodes, while skipping blank lines and lone closing braces.
+            const isAttachable = text === undefined || (trimmed.length > 0 && trimmed !== '}');
+            if (isAttachable) {
+              if (
+                !pending ||
+                pending.path !== filePath ||
+                line < pending.startLine ||
+                line - pending.startLine > 20
+              ) {
+                pending = { path: filePath, startLine: line };
+              }
+            }
+          }
+          continue;
+        }
+
+        let startLine = line;
+        let endLine: number | undefined;
+        if (
+          pending &&
+          filePath &&
+          line !== undefined &&
+          pending.path === filePath &&
+          pending.startLine < line &&
+          line - pending.startLine <= 20
+        ) {
+          startLine = pending.startLine;
+          endLine = line;
+        }
+        pending = undefined;
+
+        for (const asm of asmItems) {
+          pushInsn(asm, location, startLine, endLine);
         }
       } else if (group) {
+        pending = undefined;
         pushInsn(group);
       }
     }
 
-    return out;
+    return { insns: out, trailingPending: pending };
   }
 
   getDisassemblyMode(): DisassemblyMode {
@@ -1127,6 +1407,7 @@ export class QemuDebugAdapter implements vscode.DebugAdapter {
   private end() {
     if (this.terminated) return;
     this.terminated = true;
+    this.globalSymbols = undefined;
     if (this.stopNotifyTimer) {
       clearTimeout(this.stopNotifyTimer);
       this.stopNotifyTimer = undefined;
@@ -1249,4 +1530,133 @@ export class QemuDebugAdapter implements vscode.DebugAdapter {
   private asArray(v: MIValue | undefined): MIValue[] {
     return Array.isArray(v) ? v : [];
   }
+}
+
+function stripCCommentsAndLiterals(src: string): string {
+  let out = '';
+  let i = 0;
+  while (i < src.length) {
+    const ch = src[i];
+    const next = src[i + 1];
+    if (ch === '/' && next === '/') {
+      out += '  ';
+      i += 2;
+      while (i < src.length && src[i] !== '\n') {
+        out += ' ';
+        i++;
+      }
+    } else if (ch === '/' && next === '*') {
+      out += '  ';
+      i += 2;
+      while (i < src.length && !(src[i] === '*' && src[i + 1] === '/')) {
+        out += src[i] === '\n' ? '\n' : ' ';
+        i++;
+      }
+      if (i < src.length) {
+        out += '  ';
+        i += 2;
+      }
+    } else if (ch === '"' || ch === "'") {
+      const quote = ch;
+      out += ' ';
+      i++;
+      while (i < src.length && src[i] !== quote) {
+        if (src[i] === '\\' && i + 1 < src.length) {
+          out += src[i + 1] === '\n' ? '\n' : '  ';
+          i += 2;
+        } else {
+          out += src[i] === '\n' ? '\n' : ' ';
+          i++;
+        }
+      }
+      if (i < src.length) {
+        out += ' ';
+        i++;
+      }
+    } else {
+      out += ch;
+      i++;
+    }
+  }
+  return out;
+}
+
+function extractFunctionIdentifiers(filePath: string, targetLine: number): Set<string> {
+  const result = new Set<string>();
+  let raw: string;
+  try {
+    raw = fs.readFileSync(filePath, 'utf8');
+  } catch {
+    return result;
+  }
+
+  const stripped = stripCCommentsAndLiterals(raw);
+  let depth = 0;
+  let line = 1;
+  let stmtStartLine = 1;
+  let stmtStartOffset = 0;
+  let seenTopToken = false;
+  let inPreproc = false;
+  let openStartLine = 1;
+  let openStartOffset = 0;
+  let funcSlice = '';
+
+  for (let i = 0; i < stripped.length; i++) {
+    const ch = stripped[i];
+    if (ch === '\n') {
+      line++;
+      inPreproc = false;
+      continue;
+    }
+    if (inPreproc) continue;
+    if (depth === 0 && ch === '#' && (i === 0 || stripped[i - 1] === '\n' || /^\s+$/.test(stripped.slice(stmtStartOffset, i)))) {
+      inPreproc = true;
+      seenTopToken = false;
+      continue;
+    }
+
+    if (depth === 0) {
+      if (!seenTopToken && !/\s/.test(ch)) {
+        seenTopToken = true;
+        stmtStartLine = line;
+        stmtStartOffset = i;
+      }
+      if (ch === ';') {
+        seenTopToken = false;
+        stmtStartLine = line;
+        stmtStartOffset = i + 1;
+      } else if (ch === '{') {
+        openStartLine = stmtStartLine;
+        openStartOffset = stmtStartOffset;
+        depth = 1;
+      }
+    } else {
+      if (ch === '{') {
+        depth++;
+      } else if (ch === '}') {
+        depth--;
+        if (depth === 0) {
+          if (openStartLine <= targetLine && targetLine <= line) {
+            funcSlice = stripped.slice(openStartOffset, i + 1);
+            break;
+          }
+          seenTopToken = false;
+          stmtStartLine = line;
+          stmtStartOffset = i + 1;
+        }
+      }
+    }
+  }
+
+  if (!funcSlice && depth > 0 && openStartLine <= targetLine) {
+    funcSlice = stripped.slice(openStartOffset);
+  }
+  if (!funcSlice) return result;
+
+  const re = /(?:\.|->)\s*[A-Za-z_][A-Za-z0-9_]*|\b([A-Za-z_][A-Za-z0-9_]*)\b/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(funcSlice)) !== null) {
+    if (m[1]) result.add(m[1]);
+  }
+  return result;
 }
