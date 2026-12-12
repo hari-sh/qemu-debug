@@ -16,6 +16,9 @@ export interface VariableEntry {
   value: string;
   scope: 'local' | 'global';
   funcName?: string;
+  type?: string;
+  expr?: string;
+  children?: VariableEntry[];
 }
 
 export interface DebugViewSink {
@@ -856,6 +859,7 @@ export class QemuVariablesViewProvider implements vscode.WebviewViewProvider {
   private view?: vscode.WebviewView;
   private variables: VariableEntry[] = [];
   private decimalKeys = new Set<string>();
+  private expandOverrides = new Map<string, boolean>();
   private hasSession = false;
   private ledsRaw?: number;
   private ledsActive = false;
@@ -877,6 +881,10 @@ export class QemuVariablesViewProvider implements vscode.WebviewViewProvider {
         } else {
           this.decimalKeys.add(msg.key);
         }
+        this.postState();
+      } else if (msg.type === 'toggleExpand' && typeof msg.key === 'string') {
+        const current = typeof msg.expanded === 'boolean' ? msg.expanded : true;
+        this.expandOverrides.set(msg.key, !current);
         this.postState();
       } else if (msg.type === 'writeVariable' && typeof msg.name === 'string') {
         const handler = this.getHandler();
@@ -909,6 +917,7 @@ export class QemuVariablesViewProvider implements vscode.WebviewViewProvider {
     this.hasSession = false;
     this.variables = [];
     this.decimalKeys.clear();
+    this.expandOverrides.clear();
     this.ledsRaw = undefined;
     this.ledsActive = false;
     this.error = undefined;
@@ -927,28 +936,72 @@ export class QemuVariablesViewProvider implements vscode.WebviewViewProvider {
   }
 
   private postState() {
+    const flat: Array<{
+      key: string;
+      name: string;
+      editExpr: string;
+      scope: 'local' | 'global';
+      type?: string;
+      value: string;
+      editValue: string;
+      depth: number;
+      hasChildren: boolean;
+      expanded: boolean;
+      toggleable: boolean;
+      isDecimal: boolean;
+      editable: boolean;
+    }> = [];
+
+    const visit = (entries: VariableEntry[], parentPath: string, depth: number) => {
+      for (const v of entries) {
+        const nodePath = parentPath ? `${parentPath}.${v.name}` : `${v.funcName || ''}:${v.scope}:${v.name}`;
+        const children = v.children || [];
+        const hasChildren = children.length > 0;
+        const isLargeArray = Boolean(v.type && /\[\d*\]/.test(v.type)) && children.length > 16;
+        const defaultExpanded = hasChildren && !isLargeArray;
+        const expanded = this.expandOverrides.has(nodePath)
+          ? this.expandOverrides.get(nodePath)!
+          : defaultExpanded;
+
+        const formatted = hasChildren ? undefined : formatNumericVariable(v.value, v.type);
+        const toggleable = Boolean(formatted);
+        const isDecimal = toggleable && this.decimalKeys.has(nodePath);
+        const displayValue = formatted ? (isDecimal ? formatted.dec : formatted.hex) : v.value;
+        const editable =
+          !hasChildren &&
+          !v.value.trim().startsWith('{') &&
+          !v.value.trim().startsWith('[') &&
+          v.name !== '...';
+
+        flat.push({
+          key: nodePath,
+          name: v.name,
+          editExpr: v.expr || v.name,
+          scope: v.scope,
+          type: v.type,
+          value: displayValue,
+          editValue: formatEditableVariableValue(displayValue),
+          depth,
+          hasChildren,
+          expanded,
+          toggleable,
+          isDecimal,
+          editable,
+        });
+
+        if (hasChildren && expanded) {
+          visit(children, nodePath, depth + 1);
+        }
+      }
+    };
+
+    visit(this.variables, '', 0);
+
     void this.view?.webview.postMessage({
       type: 'state',
       hasSession: this.hasSession,
       error: this.error,
-      variables: this.variables.map((v) => {
-        const key = `${v.funcName || ''}:${v.scope}:${v.name}`;
-        const formatted = formatNumericVariable(v.value);
-        const toggleable = Boolean(formatted);
-        const isDecimal = toggleable && this.decimalKeys.has(key);
-        const displayValue = formatted ? (isDecimal ? formatted.dec : formatted.hex) : v.value;
-        const editable = !v.value.trim().startsWith('{');
-        return {
-          key,
-          name: v.name,
-          scope: v.scope,
-          value: displayValue,
-          editValue: formatEditableVariableValue(displayValue),
-          toggleable,
-          isDecimal,
-          editable,
-        };
-      }),
+      variables: flat,
     });
     this.postLeds();
   }
@@ -1057,7 +1110,21 @@ export class QemuVariablesViewProvider implements vscode.WebviewViewProvider {
       white-space: nowrap;
       flex-shrink: 0;
     }
-    .name.toggleable {
+    .twisty {
+      width: 12px;
+      text-align: center;
+      flex-shrink: 0;
+      color: var(--vscode-descriptionForeground);
+      user-select: none;
+    }
+    .twisty.expandable {
+      cursor: pointer;
+    }
+    .twisty.expandable:hover {
+      color: var(--vscode-foreground);
+    }
+    .name.toggleable,
+    .name.expandable {
       cursor: pointer;
     }
     .name.toggleable:hover {
@@ -1076,6 +1143,9 @@ export class QemuVariablesViewProvider implements vscode.WebviewViewProvider {
       padding: 1px 3px;
       border-radius: 2px;
       flex: 1;
+    }
+    .value.summary {
+      color: var(--vscode-descriptionForeground);
     }
     .value.editable {
       cursor: text;
@@ -1129,12 +1199,32 @@ export class QemuVariablesViewProvider implements vscode.WebviewViewProvider {
         return;
       }
       root.innerHTML = '';
+      const showTwisty = current.some((x) => x.hasChildren || x.depth > 0);
       for (const item of current) {
         const row = document.createElement('div');
         row.className = 'row';
+        if (item.depth > 0) {
+          row.style.paddingLeft = (6 + item.depth * 14) + 'px';
+        }
+
+        if (showTwisty) {
+          const twisty = document.createElement('span');
+          twisty.className = item.hasChildren ? 'twisty expandable' : 'twisty';
+          twisty.textContent = item.hasChildren ? (item.expanded ? '▾' : '▸') : '';
+          if (item.hasChildren) {
+            twisty.addEventListener('click', () => {
+              const sel = window.getSelection();
+              if (sel && sel.toString().length > 0) return;
+              vscode.postMessage({ type: 'toggleExpand', key: item.key, expanded: item.expanded });
+            });
+          }
+          row.appendChild(twisty);
+        }
 
         const nameEl = document.createElement('span');
-        nameEl.className = item.toggleable ? 'name toggleable' : 'name';
+        nameEl.className = item.toggleable
+          ? 'name toggleable'
+          : (item.hasChildren ? 'name expandable' : 'name');
         nameEl.textContent = item.name;
         if (item.toggleable) {
           nameEl.title = item.isDecimal
@@ -1145,6 +1235,15 @@ export class QemuVariablesViewProvider implements vscode.WebviewViewProvider {
             if (sel && sel.toString().length > 0) return;
             vscode.postMessage({ type: 'toggleBase', key: item.key });
           });
+        } else if (item.hasChildren) {
+          nameEl.title = (item.type ? item.type + ' — ' : '') + (item.expanded ? 'click to collapse' : 'click to expand');
+          nameEl.addEventListener('click', () => {
+            const sel = window.getSelection();
+            if (sel && sel.toString().length > 0) return;
+            vscode.postMessage({ type: 'toggleExpand', key: item.key, expanded: item.expanded });
+          });
+        } else if (item.type) {
+          nameEl.title = item.type;
         }
         row.appendChild(nameEl);
 
@@ -1159,7 +1258,7 @@ export class QemuVariablesViewProvider implements vscode.WebviewViewProvider {
             const val = input.value.trim();
             editingKey = null;
             if (val && val !== item.editValue) {
-              vscode.postMessage({ type: 'writeVariable', name: item.name, value: val });
+              vscode.postMessage({ type: 'writeVariable', name: item.editExpr || item.name, value: val });
             }
             render();
           };
@@ -1177,11 +1276,14 @@ export class QemuVariablesViewProvider implements vscode.WebviewViewProvider {
           setTimeout(() => { input.focus(); input.select(); }, 0);
         } else {
           const valEl = document.createElement('span');
-          valEl.className = item.editable ? 'value editable' : 'value';
+          valEl.className = item.hasChildren
+            ? 'value summary'
+            : (item.editable ? 'value editable' : 'value');
           valEl.textContent = item.value;
+          const typeSuffix = item.type ? ' (' + item.type + ')' : '';
           valEl.title = item.editable
-            ? item.name + ': ' + item.value + ' — click value to edit'
-            : item.name + ': ' + item.value;
+            ? item.name + typeSuffix + ': ' + item.value + ' — click value to edit'
+            : item.name + typeSuffix + ': ' + item.value;
           if (item.editable) {
             valEl.addEventListener('click', () => {
               const sel = window.getSelection();
@@ -1193,7 +1295,7 @@ export class QemuVariablesViewProvider implements vscode.WebviewViewProvider {
           row.appendChild(valEl);
         }
 
-        if (item.scope === 'global') {
+        if (item.depth === 0 && item.scope === 'global') {
           const tagEl = document.createElement('span');
           tagEl.className = 'tag';
           tagEl.textContent = 'global';
@@ -1298,14 +1400,24 @@ export function normalizeAddress(input: string): string | undefined {
   return `0x${(num >>> 0).toString(16).padStart(8, '0')}`;
 }
 
-function formatNumericVariable(rawValue: string): { hex: string; dec: string } | undefined {
+function typeBitWidth(rawType?: string): number | undefined {
+  if (!rawType) return undefined;
+  const t = rawType.replace(/\b(const|volatile|restrict)\b/g, ' ').replace(/\s+/g, ' ').trim();
+  if (/\b(uint8_t|int8_t|u8|s8|unsigned char|signed char|char)\b/.test(t) && !/[*[]/.test(t)) return 8;
+  if (/\b(uint16_t|int16_t|u16|s16|unsigned short|signed short|short)\b/.test(t) && !/[*[]/.test(t)) return 16;
+  if (/\b(uint64_t|int64_t|u64|s64|unsigned long long|long long)\b/.test(t) && !/[*[]/.test(t)) return 64;
+  return undefined;
+}
+
+function formatNumericVariable(rawValue: string, rawType?: string): { hex: string; dec: string } | undefined {
   const trimmed = rawValue.trim();
   const intMatch = trimmed.match(/^(-?\d+)(\s+'[^']*')?$/);
   if (intMatch) {
     const dec = intMatch[1];
     const suffix = intMatch[2] || '';
     const n = BigInt(dec);
-    const bits = n >= -0x80000000n && n <= 0xffffffffn ? 32 : 64;
+    const hintBits = typeBitWidth(rawType);
+    const bits = hintBits ?? (n >= -0x80000000n && n <= 0xffffffffn ? 32 : 64);
     const hex = `0x${BigInt.asUintN(bits, n).toString(16).padStart(bits / 4, '0')}`;
     return { hex: `${hex}${suffix}`, dec: `${dec}${suffix}` };
   }
@@ -1313,7 +1425,10 @@ function formatNumericVariable(rawValue: string): { hex: string; dec: string } |
   if (hexMatch) {
     const suffix = hexMatch[2] || '';
     const n = BigInt(hexMatch[1]);
-    return { hex: trimmed, dec: `${n.toString(10)}${suffix}` };
+    const hintBits = typeBitWidth(rawType);
+    const bits = hintBits ?? (n <= 0xffffffffn ? 32 : 64);
+    const hex = `0x${BigInt.asUintN(bits, n).toString(16).padStart(bits / 4, '0')}`;
+    return { hex: `${hex}${suffix}`, dec: `${n.toString(10)}${suffix}` };
   }
   return undefined;
 }

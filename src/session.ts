@@ -83,6 +83,7 @@ export class QemuDebugAdapter implements vscode.DebugAdapter {
   private stopSeq = 0;
   private stopNotifyTimer?: NodeJS.Timeout;
   private activeFrameId = 0;
+  private varsRefreshSeq = 0;
   private terminated = false;
   private disposed = false;
 
@@ -776,9 +777,11 @@ export class QemuDebugAdapter implements vscode.DebugAdapter {
 
   async refreshVariablesView(): Promise<void> {
     if (!this.views || this.status !== 'Stopped' || this.terminated) return;
+    const seq = ++this.varsRefreshSeq;
     try {
       const frameId = this.activeFrameId;
-      const varsRec = await this.mi(`stack-list-variables --thread 1 --frame ${frameId} --all-values`);
+      await this.mi(`stack-select-frame ${frameId}`);
+      const varsRec = await this.mi(`stack-list-variables --thread 1 --frame ${frameId} --simple-values`);
       let frameInfo = this.frameLocations.get(frameId);
       if (!frameInfo) {
         const framesRec = await this.mi('stack-list-frames');
@@ -800,16 +803,15 @@ export class QemuDebugAdapter implements vscode.DebugAdapter {
       const locals: VariableEntry[] = [];
       const localNames = new Set<string>();
       for (const item of this.asArray(varsRec.results.variables)) {
+        if (this.status !== 'Stopped' || this.terminated || seq !== this.varsRefreshSeq) return;
         const obj = this.asObject(item);
         const name = this.asString(obj?.name);
         if (!name) continue;
         localNames.add(name);
-        locals.push({
-          name,
-          value: this.asString(obj?.value) || '{...}',
-          scope: 'local',
-          funcName,
-        });
+        const fallbackVal = this.asString(obj?.value) || '{...}';
+        const fallbackType = this.asString(obj?.type) || undefined;
+        const entry = await this.inspectVariable(name, 'local', funcName, fallbackVal, fallbackType);
+        locals.push(entry);
       }
 
       const globals: VariableEntry[] = [];
@@ -829,26 +831,149 @@ export class QemuDebugAdapter implements vscode.DebugAdapter {
         }
 
         for (const id of usedIds) {
+          if (this.status !== 'Stopped' || this.terminated || seq !== this.varsRefreshSeq) return;
           const sym = candidates.get(id);
           if (!sym) continue;
           try {
-            const evalRec = await this.mi(`data-evaluate-expression --thread 1 --frame ${frameId} "${this.escapeMI(sym.name)}"`);
-            const val = this.asString(evalRec.results.value);
-            if (val) {
-              globals.push({ name: sym.name, value: val, scope: 'global', funcName });
-            }
+            const entry = await this.inspectVariable(sym.name, 'global', funcName);
+            globals.push(entry);
           } catch {
             // Skip symbols that are not value expressions (e.g. types or optimized-out labels)
           }
         }
       }
 
-      if (this.status === 'Stopped') {
+      if (this.status === 'Stopped' && !this.terminated && seq === this.varsRefreshSeq) {
         this.views.setVariables([...locals, ...globals]);
       }
     } catch {
       // Ignore transient read errors while stepping/resuming
     }
+  }
+
+  private async inspectVariable(
+    exprName: string,
+    scope: 'local' | 'global',
+    funcName?: string,
+    fallbackVal?: string,
+    fallbackType?: string
+  ): Promise<VariableEntry> {
+    let created: MIRecord;
+    try {
+      created = await this.mi(`var-create - @ "${this.escapeMI(exprName)}"`);
+    } catch (err) {
+      if (fallbackVal !== undefined) {
+        return {
+          name: exprName,
+          value: normalizeVariableValue(fallbackVal, fallbackType),
+          scope,
+          funcName,
+          type: fallbackType,
+          expr: exprName,
+        };
+      }
+      throw err;
+    }
+
+    const rootVar = this.asString(created.results.name);
+    try {
+      const rootType = this.asString(created.results.type) || fallbackType;
+      const rootVal = this.asString(created.results.value) || fallbackVal || '{...}';
+      const rootNumChild = Number(this.asString(created.results.numchild) || '0');
+      return await this.readVarNode(rootVar, exprName, exprName, rootType, rootVal, rootNumChild, 0, scope, funcName);
+    } finally {
+      if (rootVar) {
+        await this.mi(`var-delete "${this.escapeMI(rootVar)}"`).catch(() => {});
+      }
+    }
+  }
+
+  private async readVarNode(
+    varName: string,
+    displayName: string,
+    expr: string,
+    rawType: string | undefined,
+    rawVal: string,
+    numChild: number,
+    depth: number,
+    scope: 'local' | 'global',
+    funcName?: string
+  ): Promise<VariableEntry> {
+    let value = normalizeVariableValue(rawVal, rawType);
+    if (isCharArrayType(rawType)) {
+      try {
+        const strRec = await this.mi(`data-evaluate-expression "${this.escapeMI(expr)}"`);
+        const strVal = this.asString(strRec.results.value).trim();
+        if (strVal && !value.includes(strVal)) {
+          value = `${value} ${strVal}`;
+        }
+      } catch {
+        // Keep array length summary if string evaluation fails
+      }
+    }
+
+    const MAX_VAR_DEPTH = 6;
+    const MAX_VAR_CHILDREN = 64;
+    let children: VariableEntry[] | undefined;
+
+    if (numChild > 0 && !isPointerType(rawType) && depth < MAX_VAR_DEPTH) {
+      try {
+        const listRec = await this.mi(`var-list-children --all-values "${this.escapeMI(varName)}" 0 ${MAX_VAR_CHILDREN}`);
+        children = [];
+        for (const entry of this.asArray(listRec.results.children)) {
+          const rawObj = this.asObject(entry);
+          const child = rawObj?.child ? this.asObject(rawObj.child) : rawObj;
+          const cVar = this.asString(child?.name);
+          const cExp = this.asString(child?.exp);
+          const cType = this.asString(child?.type) || undefined;
+          const cVal = this.asString(child?.value);
+          const cNum = Number(this.asString(child?.numchild) || '0');
+          if (!cVar || !cExp) continue;
+
+          if (!cType && !cVal && (cExp === 'public' || cExp === 'private' || cExp === 'protected')) {
+            continue;
+          }
+
+          const isAnon = cExp.startsWith('<anonymous');
+          const isIndex = /^\d+$/.test(cExp);
+          const childName = isIndex ? `[${cExp}]` : cExp;
+          const childExpr = isAnon ? expr : isIndex ? `${expr}[${cExp}]` : `${expr}.${cExp}`;
+          children.push(
+            await this.readVarNode(
+              cVar,
+              childName,
+              childExpr,
+              cType,
+              cVal || '{...}',
+              cNum,
+              depth + 1,
+              scope,
+              funcName
+            )
+          );
+        }
+        if (numChild > MAX_VAR_CHILDREN) {
+          children.push({
+            name: '...',
+            value: `(${numChild - MAX_VAR_CHILDREN} more items)`,
+            scope,
+            funcName,
+          });
+        }
+      } catch {
+        children = undefined;
+      }
+    }
+
+    return {
+      name: displayName,
+      value,
+      scope,
+      funcName,
+      type: rawType,
+      expr,
+      children,
+    };
   }
 
   private async getGlobalSymbols(): Promise<GlobalSymbolInfo[]> {
@@ -965,7 +1090,7 @@ export class QemuDebugAdapter implements vscode.DebugAdapter {
       throw new Error('Target must be stopped before writing variables.');
     }
     const cleanName = name.trim();
-    if (!cleanName || !/^[a-zA-Z_$][a-zA-Z0-9_$.]*$/.test(cleanName)) {
+    if (!cleanName || !/^[a-zA-Z_$(][a-zA-Z0-9_$.[\]>()-]*$/.test(cleanName)) {
       throw new Error(`Invalid variable name: ${name}`);
     }
     const trimmed = rawValue.trim();
@@ -1530,6 +1655,33 @@ export class QemuDebugAdapter implements vscode.DebugAdapter {
   private asArray(v: MIValue | undefined): MIValue[] {
     return Array.isArray(v) ? v : [];
   }
+}
+
+function isCharType(rawType?: string): boolean {
+  if (!rawType) return false;
+  const t = rawType.replace(/\b(const|volatile|restrict)\b/g, ' ').replace(/\s+/g, ' ').trim();
+  return /^char(?:\s*(?:\*|\[[^\]]*\]))*$/.test(t);
+}
+
+function isCharArrayType(rawType?: string): boolean {
+  if (!rawType) return false;
+  const t = rawType.replace(/\b(const|volatile|restrict)\b/g, ' ').replace(/\s+/g, ' ').trim();
+  return /^char\s*\[[^\]]*\]$/.test(t);
+}
+
+function isPointerType(rawType?: string): boolean {
+  if (!rawType) return false;
+  const t = rawType.replace(/\b(const|volatile|restrict)\b/g, ' ').replace(/\s+/g, ' ').trim();
+  return /\*$/.test(t) || /\(\*\)/.test(t);
+}
+
+function normalizeVariableValue(rawValue: string, rawType?: string): string {
+  let val = rawValue.trim();
+  if (!isCharType(rawType)) {
+    val = val.replace(/^(-?\d+|0x[0-9a-fA-F]+)\s+'(?:\\.|[^'])*'$/, '$1');
+    val = val.replace(/\s+"(?:\\.|[^"])*"$/, '');
+  }
+  return val;
 }
 
 function stripCCommentsAndLiterals(src: string): string {
